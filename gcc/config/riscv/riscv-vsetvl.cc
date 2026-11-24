@@ -1102,41 +1102,6 @@ unpack_ime_req (HOST_WIDE_INT p)
   return r;
 }
 
-/* Compute log2(lambda) for an IME instruction with the given accumulator
-   SEW_BITS and register-group multiplier MUL_C, using the compile-time
-   knowledge of VLEN (if any).  Returns:
-
-     >= 0 : the log2 of the required lambda (so lambda = 1 << result);
-	    lambda is always in {1, 2, 4, 8, 16, 32, 64} so the result is
-	    in the range [0, 6].
-     -1   : VLEN is not compile-time known; the caller must emit a
-	    runtime computation.
-     -2   : the (VLEN, SEW, MUL_C) triple cannot yield an integer lambda.
-	    The caller must raise a diagnostic.  */
-
-static int
-compute_ime_lambda_log2 (int sew_bits, int mul_c)
-{
-  if (!BYTES_PER_RISCV_VECTOR.is_constant ())
-    return -1;
-
-  HOST_WIDE_INT vlenb = BYTES_PER_RISCV_VECTOR.to_constant ();
-  HOST_WIDE_INT vlen_bits = vlenb * 8;
-  HOST_WIDE_INT denom = (HOST_WIDE_INT) sew_bits * mul_c;
-  if (denom <= 0 || vlen_bits < denom || vlen_bits % denom != 0)
-    return -2;
-  HOST_WIDE_INT lambda_sq = vlen_bits / denom;
-  if (lambda_sq <= 0 || (lambda_sq & (lambda_sq - 1)) != 0)
-    return -2;
-  int log_sq = exact_log2 (lambda_sq);
-  if (log_sq < 0 || (log_sq & 1) != 0)
-    return -2;
-  int lambda_log2 = log_sq >> 1;
-  if (lambda_log2 < 0 || lambda_log2 > 6)
-    return -2;
-  return lambda_log2;
-}
-
 /* The effect of an instruction on vtype.lambda, and the lambda state
    reaching an instruction:
 
@@ -1676,8 +1641,8 @@ riscv_extract_ime_requirements (rtx_insn *rinsn)
      must be a whole number of registers.  */
   if (r.mul_c <= LMUL_8 || r.mul_c == LMUL_16)
     r.lambda_log2
-      = compute_ime_lambda_log2 (r.sew,
-				 r.mul_c == LMUL_16 ? 16 : 1 << r.mul_c);
+      = ime_static_lambda_log2 (r.sew,
+				r.mul_c == LMUL_16 ? 16 : 1 << r.mul_c);
   else
     r.lambda_log2 = -2;
 
@@ -2508,9 +2473,10 @@ compute_static_vtype_without_lambda (const vsetvl_info &info, int xlen)
 
 /* Return a const_int rtx holding the full vtype value for an IME
    instruction with a static lambda, for the vtype operand of
-   `@vsetvl_ime<mode>', whose template loads it.  Return NULL_RTX after
-   reporting an error if the lambda is invalid or not allowed, and for a
-   runtime lambda, whose vtype the expander computes.  */
+   `@vsetvl_ime<mode>', whose template loads it.  Return NULL_RTX for a
+   runtime lambda, whose vtype the expander computes.  The expander emits
+   no instruction whose geometry has no lambda at a known VLEN, or a
+   lambda that `-mrvv-ime-lambda=' does not allow.  */
 
 static rtx
 emit_ime_vtype_build (const vsetvl_info &info)
@@ -2519,22 +2485,10 @@ emit_ime_vtype_build (const vsetvl_info &info)
   int xlen = GET_MODE_BITSIZE (Pmode);
   HOST_WIDE_INT static_val = compute_static_vtype_without_lambda (info, xlen);
 
-  if (r.lambda_log2 == -2)
-    {
-      sorry ("IME intrinsic: the %<(VLEN, SEW, MUL_C)%> combination does "
-	     "not yield a supported %<lambda%> value");
-      return NULL_RTX;
-    }
-
+  gcc_assert (r.lambda_log2 != -2);
   if (r.lambda_log2 >= 0)
     {
-      int lambda_val = 1 << r.lambda_log2;
-      if (!riscv_ime_lambda_supported_p (lambda_val))
-	{
-	  error ("IME intrinsic requires %<lambda=%d%> which is not in the "
-		 "set allowed by %<-mrvv-ime-lambda=%>", lambda_val);
-	  return NULL_RTX;
-	}
+      gcc_assert (riscv_ime_lambda_supported_p (1 << r.lambda_log2));
       /* Static lambda: the full vtype is a compile-time constant.  */
       return gen_int_mode (static_val | lambda_vtype_bits (r.lambda_log2),
 			   Pmode);

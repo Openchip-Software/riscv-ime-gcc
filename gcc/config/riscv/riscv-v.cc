@@ -6397,6 +6397,42 @@ splat_to_scalar_move_p (rtx *ops)
 	 && known_ge (GET_MODE_SIZE (Pmode), GET_MODE_SIZE (GET_MODE (ops[3])));
 }
 
+/* Compute log2(lambda) for an IME instruction with the given accumulator
+   SEW_BITS and register-group multiplier MUL_C, using the compile-time
+   knowledge of VLEN (if any).  Returns:
+
+     >= 0 : the log2 of the required lambda (so lambda = 1 << result);
+	    lambda is always in {1, 2, 4, 8, 16, 32, 64} so the result is
+	    in the range [0, 6].
+     -1   : VLEN is not compile-time known; the caller must emit a
+	    runtime computation.
+     -2   : the (VLEN, SEW, MUL_C) triple cannot yield an integer lambda.
+	    The expander warns and traps instead of emitting the
+	    instruction.  */
+
+int
+ime_static_lambda_log2 (int sew_bits, int mul_c)
+{
+  if (!BYTES_PER_RISCV_VECTOR.is_constant ())
+    return -1;
+
+  HOST_WIDE_INT vlenb = BYTES_PER_RISCV_VECTOR.to_constant ();
+  HOST_WIDE_INT vlen_bits = vlenb * 8;
+  HOST_WIDE_INT denom = (HOST_WIDE_INT) sew_bits * mul_c;
+  if (denom <= 0 || vlen_bits < denom || vlen_bits % denom != 0)
+    return -2;
+  HOST_WIDE_INT lambda_sq = vlen_bits / denom;
+  if (lambda_sq <= 0 || (lambda_sq & (lambda_sq - 1)) != 0)
+    return -2;
+  int log_sq = exact_log2 (lambda_sq);
+  if (log_sq < 0 || (log_sq & 1) != 0)
+    return -2;
+  int lambda_log2 = log_sq >> 1;
+  if (lambda_log2 < 0 || lambda_log2 > 6)
+    return -2;
+  return lambda_log2;
+}
+
 /* Emit a runtime IME vtype setup sequence.  Called from IME intrinsic
    expanders when VLEN is not compile-time known (i.e. when
    !BYTES_PER_RISCV_VECTOR.is_constant ()).
