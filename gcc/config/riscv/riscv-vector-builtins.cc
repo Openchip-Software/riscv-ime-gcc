@@ -5654,7 +5654,7 @@ function_expander::prepare_contiguous_load_insn ()
 }
 
 /* Use contiguous load INSN.  EXTRA1 and EXTRA2, if nonnull, are
-   trailing constant operands of INSN.  */
+   trailing operands of INSN.  */
 rtx
 function_expander::use_contiguous_load_insn (insn_code icode, rtx extra1,
 					     rtx extra2)
@@ -5741,7 +5741,7 @@ function_expander::use_fof_load_insn ()
 }
 
 /* Use contiguous store INSN.  EXTRA1 and EXTRA2, if nonnull, are
-   trailing constant operands of INSN.  */
+   trailing operands of INSN.  */
 rtx
 function_expander::use_contiguous_store_insn (insn_code icode, rtx extra1,
 					      rtx extra2)

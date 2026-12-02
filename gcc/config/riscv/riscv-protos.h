@@ -108,6 +108,7 @@ struct riscv_address_info {
    in riscv.cc for the protocol.  */
 extern rtx riscv_ime_get_last_full_vtype (void);
 extern void riscv_ime_set_last_full_vtype (rtx);
+extern rtx riscv_ime_lambda_request (void);
 
 /* Per-function IME probe-dedup cache.  `lookup' returns the cached
    `full_vtype' rtx for KEY and sets *BAD to the probe's failure flag
