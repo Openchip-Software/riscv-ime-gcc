@@ -3403,6 +3403,10 @@ public:
     rtx new_vt = expand_simple_binop (m, IOR, masked, set_bits,
 				      NULL_RTX, 1, OPTAB_DIRECT);
     new_vt = force_reg (m, new_vt);
+    /* A request that is not a known nonzero lambda is kept, so that the
+       vsetvl pass can make it again at another SEW.  */
+    if (lattice_hint == const0_rtx)
+      emit_move_insn (riscv_ime_lambda_request (), set_bits);
     emit_insn (gen_riscv_vsetlambda_install (m, new_vt, lattice_hint));
   }
 
@@ -3516,12 +3520,17 @@ public:
   {
     unsigned lambda = ime_tile_lambda (e.variant);
     unsigned as_e = ime_tile_as_e (e.variant);
-    rtx lambda_op = GEN_INT (lambda ? 1 << (lambda - 1) : 0);
-    rtx width_op = GEN_INT (as_e ? 4 << as_e : 0);
+    /* The lambda immediate, with the storage width above its eight
+       bits.  */
+    rtx const_op = GEN_INT ((lambda ? 1 << (lambda - 1) : 0)
+			    | (as_e ? 4 << as_e : 0) << 8);
+    /* Without a lambda immediate the lambda comes from vtype, and may
+       have been requested with `__riscv_vsetlambda'.  */
+    rtx request_op = lambda ? const0_rtx : riscv_ime_lambda_request ();
     insn_code icode = code_for_pred_ime (m_unspec, e.vector_mode ());
     return (m_store_p
-	    ? e.use_contiguous_store_insn (icode, lambda_op, width_op)
-	    : e.use_contiguous_load_insn (icode, lambda_op, width_op));
+	    ? e.use_contiguous_store_insn (icode, const_op, request_op)
+	    : e.use_contiguous_load_insn (icode, const_op, request_op));
   }
 
 private:

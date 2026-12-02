@@ -104,6 +104,7 @@
   ;; upper vtype bits; they require a register source containing the full
   ;; vtype value.
   UNSPEC_VSETVL_IME
+  UNSPEC_VSETVL_IME_REQUEST
 
   ;; IME `pair' / `unpair' primitives.  These map an m16 accumulator
   ;; value (occupying 16 consecutive vector registers at a 16-aligned
@@ -129,6 +130,10 @@
   ;; a const_int in the supported set, and as a may-DEF otherwise.
   UNSPECV_VSETLAMBDA
 
+  ;; The same write of vtype.lambda, emitted by the vsetvl pass to make a
+  ;; lambda request again before a tile load or store.
+  UNSPECV_VSETLAMBDA_REQUEST
+
   ;; Volatile-read of the hardware vtype CSR.  Used inside the
   ;; vsetlambda RMW (csrr -> mask -> OR -> install) and inside the
   ;; runtime-VLEN WARL verification sequence.  Must remain ordered
@@ -138,18 +143,6 @@
   ;; above it and observe stale vtype after the pass materialises a
   ;; real vsetvli at the placeholder's site.
   UNSPECV_READ_VTYPE
-
-  ;; Lambda-preserving vsetvl: read current vtype.lambda dynamically
-  ;; and merge it with a compile-time-known (SEW, LMUL, ta, ma,
-  ;; altfmt, bs) bit pattern, then issue a register-form vsetvl.
-  ;; Emitted by the vsetvl pass before an IME tile/mmacc consumer
-  ;; whose lambda reach-state in the lambda lattice is
-  ;; DEFINED_RUNTIME (a `__riscv_vsetlambda(v)' with a runtime arg
-  ;; established lambda earlier; the value is unknown statically but
-  ;; must be preserved across the implicit vtype reconfiguration
-  ;; this insn performs).  See the corresponding emission branch in
-  ;; `pre_vsetvl::insert_vsetvl_insn'.
-  UNSPECV_VSETVL_PRESERVE_LAMBDA
 ])
 
 ;; -----------------------------------------------------------------------
@@ -826,70 +819,60 @@
   [(set_attr "type" "vsetvl")
    (set_attr "mode" "<MODE>")])
 
-;; Lambda-preserving vsetvl.  Reads current vtype.lambda dynamically
-;; and merges it with the static (SEW, LMUL, ta, ma, altfmt, bs) bits
-;; supplied in operand 2, then issues a register-form vsetvl that
-;; writes the resulting vtype value while computing VL from operand 1
-;; (the AVL).
+;; Make a lambda request again and keep VL and the other fields of
+;; vtype: read vtype, replace its lambda field with operand 0, which has
+;; the field in its vtype position, and install the result with
+;; `vsetvl x0, x0'.  The vsetvl pass emits it before a tile load or store
+;; that has no vsetvl of its own, when the SEW may have changed since the
+;; request and the hardware may have replaced the lambda.  vtype is valid
+;; before a vector instruction, so that clearing vill with the lambda
+;; field loses nothing.
 ;;
-;; Used by the vsetvl pass when it needs to insert a vsetvli before
-;; an IME tile/mmacc consumer that follows a runtime-arg
-;; `__riscv_vsetlambda' (lambda lattice reach: DEFINED_RUNTIME).  A
-;; plain vsetvli would WARL-clobber the user's lambda; this pattern
-;; transplants the live vtype.lambda field into the new vtype.
+;; Operand 0: the lambda field to request.
+;; Operand 1: its encoding (const_int 1..7) if it is known, or 0.  The
+;;            assembly output ignores it; the vsetvl pass reads it.
+;; Operand 2: scratch register for the vtype.
+(define_insn "@vsetlambda_request<mode>"
+  [(set (reg:SI VTYPE_REGNUM)
+	(unspec_volatile:SI
+	  [(match_operand:P 0 "register_operand"  "r")
+	   (match_operand   1 "const_int_operand" "i")
+	   (reg:SI VTYPE_REGNUM)]
+	  UNSPECV_VSETLAMBDA_REQUEST))
+   (clobber (match_operand:P 2 "register_operand" "=&r"))]
+  "TARGET_VECTOR && IN_RANGE (INTVAL (operands[1]), 0, 7)"
+  "csrr\t%2,vtype\n\tslli\t%2,%2,4\n\tsrli\t%2,%2,4\n\tor\t%2,%2,%0\n\tvsetvl\tx0,x0,%2"
+  [(set_attr "type" "vsetvl")
+   (set_attr "mode" "<MODE>")])
+
+;; A vsetvl that requests a lambda held in a register: operand 3 has the
+;; lambda field in its vtype position, as `__riscv_vsetlambda' with a
+;; run-time argument left it (see `riscv_ime_lambda_request'), and is
+;; merged with the static (SEW, LMUL, ta, ma) bits of operand 2.  The
+;; vsetvl pass emits it in place of the vsetvli before a tile load or
+;; store, when the SEW may have changed since the request and the
+;; hardware may have replaced the lambda; a vsetvli would only ask for
+;; the lambda that vtype has.
 ;;
 ;; Operands:
-;;   0: destination VL register (also used as the scratch for csrr
-;;      and the result of the bit-manipulation chain)
+;;   0: destination VL register (also the scratch for the vtype)
 ;;   1: AVL -- register or zero for VLMAX
 ;;   2: static vtype bits as const_int, with the lambda field == 0
-;;      (the SEW/LMUL/ta/ma/altfmt/bs encoding from the consumer's
-;;      demand)
-;;
-;; Scratch:
-;;   3: additional GPR for the mask and the static-bits load
-;;
-;; Asm template (RV64; RV32 differs only in the shift amount):
-;;   csrr   %0, vtype                ; %0 = current vtype
-;;   li     %3, 7
-;;   slli   %3, %3, XLEN-4           ; %3 = lambda mask = 0x7 << (XLEN-4)
-;;   and    %0, %0, %3               ; %0 = vtype & lambda_mask (only λ bits set)
-;;   li     %3, %c2                  ; %3 = static_bits (λ field == 0)
-;;   or     %0, %0, %3               ; %0 = combined vtype
-;;   vsetvl %0, %z1, %0              ; install and produce VL
-(define_insn "@riscv_vsetvl_preserve_lambda<mode>"
-  [(set (match_operand:P 0 "register_operand"            "=&r")
-	(unspec_volatile:P
-	  [(match_operand:P 1 "pmode_reg_or_0_operand"   " rJ")
-	   (match_operand   2 "const_int_operand"        "  i")
-	   (reg:SI VTYPE_REGNUM)]
-	  UNSPECV_VSETVL_PRESERVE_LAMBDA))
+;;   3: the lambda field to request
+(define_insn "@vsetvl_ime_request<mode>"
+  [(set (match_operand:P 0 "register_operand"             "=&r")
+	(unspec:P [(match_operand:P 1 "pmode_reg_or_0_operand" " rJ")
+		   (match_operand 2 "const_int_operand"    "  i")
+		   (match_operand:P 3 "register_operand"   "  r")]
+		  UNSPEC_VSETVL_IME_REQUEST))
    (set (reg:SI VL_REGNUM)
-	(unspec_volatile:SI [(match_dup 1) (match_dup 2)
-			     (reg:SI VTYPE_REGNUM)]
-			    UNSPECV_VSETVL_PRESERVE_LAMBDA))
+	(unspec:SI [(match_dup 1) (match_dup 2) (match_dup 3)]
+		   UNSPEC_VSETVL_IME_REQUEST))
    (set (reg:SI VTYPE_REGNUM)
-	(unspec_volatile:SI [(match_dup 2) (reg:SI VTYPE_REGNUM)]
-			    UNSPECV_VSETVL_PRESERVE_LAMBDA))
-   (clobber (match_operand:P 3 "register_operand"        "=&r"))]
+	(unspec:SI [(match_dup 2) (match_dup 3)]
+		   UNSPEC_VSETVL_IME_REQUEST))]
   "TARGET_VECTOR"
-  {
-    return TARGET_64BIT
-      ? "csrr\t%0,vtype\n\t"
-	"li\t%3,7\n\t"
-	"slli\t%3,%3,60\n\t"
-	"and\t%0,%0,%3\n\t"
-	"li\t%3,%2\n\t"
-	"or\t%0,%0,%3\n\t"
-	"vsetvl\t%0,%z1,%0"
-      : "csrr\t%0,vtype\n\t"
-	"li\t%3,7\n\t"
-	"slli\t%3,%3,28\n\t"
-	"and\t%0,%0,%3\n\t"
-	"li\t%3,%2\n\t"
-	"or\t%0,%0,%3\n\t"
-	"vsetvl\t%0,%z1,%0";
-  }
+  "li\t%0,%2\n\tor\t%0,%0,%3\n\tvsetvl\t%0,%z1,%0"
   [(set_attr "type" "vsetvl")
    (set_attr "mode" "<MODE>")])
 
@@ -937,9 +920,16 @@
 ;; Zvvmtls / Zvvmttls - tile load (vmtl.v, vmttl.v) and store (vmts.v, vmtts.v)
 ;; ---------------------------------------------------------------------------
 ;;
-;; The two last operands are the lambda immediate (0, or N for the ",LN"
-;; forms) and the storage element width S of the _as_e{S} forms (0 for
-;; the element width).  S sets the SEW and is at least the element width.
+;; The two last operands are a constant and the lambda request.  The
+;; constant has the lambda immediate in its low eight bits (0, or N for
+;; the ",LN" forms) and above them the storage element width S of the
+;; _as_e{S} forms (0 for the element width); S sets the SEW and is at
+;; least the element width.  The lambda request is the register that
+;; holds the lambda field of the last run-time `__riscv_vsetlambda'
+;; request (see `riscv_ime_lambda_request'), or zero with a lambda
+;; immediate or once the register is known to be zero.  The instruction
+;; does not read the register: the vsetvl pass makes the request again
+;; from it if the SEW has changed since.
 
 (define_int_iterator IME_TILE_LOAD [UNSPEC_VMTL UNSPEC_VMTTL])
 (define_int_iterator IME_TILE_STORE [UNSPEC_VMTS UNSPEC_VMTTS])
@@ -973,13 +963,14 @@
 	     (mem:BLK (scratch))
 	     (match_operand 4 "pmode_reg_or_0_operand"       " rJ,  rJ")
 	     (match_operand 9 "const_int_operand"            "  i,   i")
-	     (match_operand 10 "const_int_operand"           "  i,   i")]
+	     (match_operand 10 "vtype_op_operand"            " rJ,  rJ")]
 	    IME_TILE_LOAD)
 	  (match_operand:VI_LMUL1 2 "vector_merge_operand"   " vu,  vu")))]
   "<ime_tile_cond>
-   && GET_MODE_UNIT_BITSIZE (<MODE>mode) <= (INTVAL (operands[10])
-					      ? INTVAL (operands[10]) : 64)"
+   && GET_MODE_UNIT_BITSIZE (<MODE>mode) <= (INTVAL (operands[9]) >> 8
+					      ? INTVAL (operands[9]) >> 8 : 64)"
   {
+    operands[9] = GEN_INT (INTVAL (operands[9]) & 0xff);
     return (INTVAL (operands[9])
 	    ? "<ime_tile>.v\t%0,%3,%z4,L%9%p1" : "<ime_tile>.v\t%0,%3,%z4%p1");
   }
@@ -987,7 +978,7 @@
    (set_attr "ime_tile" "yes")
    (set_attr "mode" "<MODE>")
    (set (attr "sew")
-	(symbol_ref "INTVAL (operands[10]) ? INTVAL (operands[10])
+	(symbol_ref "INTVAL (operands[9]) >> 8 ? INTVAL (operands[9]) >> 8
 		     : GET_MODE_UNIT_BITSIZE (<MODE>mode)"))])
 
 ;; Operand layout follows @pred_strided_store: 0 is the memory
@@ -1006,12 +997,13 @@
 	   (match_operand 2 "pmode_reg_or_0_operand"      "   rJ")
 	   (match_operand:VI_LMUL1 3 "register_operand"   "   vr")
 	   (match_operand 6 "const_int_operand"           "    i")
-	   (match_operand 7 "const_int_operand"           "    i")]
+	   (match_operand 7 "vtype_op_operand"            "   rJ")]
 	  IME_TILE_STORE))]
   "<ime_tile_cond>
-   && GET_MODE_UNIT_BITSIZE (<MODE>mode) <= (INTVAL (operands[7])
-					      ? INTVAL (operands[7]) : 64)"
+   && GET_MODE_UNIT_BITSIZE (<MODE>mode) <= (INTVAL (operands[6]) >> 8
+					      ? INTVAL (operands[6]) >> 8 : 64)"
   {
+    operands[6] = GEN_INT (INTVAL (operands[6]) & 0xff);
     return (INTVAL (operands[6])
 	    ? "<ime_tile>.v\t%3,%0,%z2,L%6%p1" : "<ime_tile>.v\t%3,%0,%z2%p1");
   }
@@ -1019,7 +1011,7 @@
    (set_attr "ime_tile" "yes")
    (set_attr "mode" "<MODE>")
    (set (attr "sew")
-	(symbol_ref "INTVAL (operands[7]) ? INTVAL (operands[7])
+	(symbol_ref "INTVAL (operands[6]) >> 8 ? INTVAL (operands[6]) >> 8
 		     : GET_MODE_UNIT_BITSIZE (<MODE>mode)"))
    (set (attr "avl_type_idx") (const_int 5))])
 
