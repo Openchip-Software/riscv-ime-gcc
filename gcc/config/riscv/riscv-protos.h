@@ -672,6 +672,7 @@ int get_ta (rtx);
 int get_ma (rtx);
 int get_avl_type (rtx);
 unsigned int calculate_ratio (unsigned int, enum vlmul_type);
+int ime_static_lambda_log2 (int, int);
 enum tail_policy
 {
   TAIL_UNDISTURBED = 0,

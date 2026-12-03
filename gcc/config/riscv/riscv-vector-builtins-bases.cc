@@ -39,6 +39,7 @@
 #include "gimplify.h"
 #include "explow.h"
 #include "emit-rtl.h"
+#include "builtins.h"
 #include "tree-vector-builder.h"
 #include "rtx-vector-builder.h"
 #include "riscv-vector-builtins.h"
@@ -3004,6 +3005,39 @@ maybe_emit_ime_runtime_vtype (function_expander &e,
 				avl);
 }
 
+/* Return true if the IME multiply-accumulate E has a lambda that it can
+   run with, or if that is known only at run time, when the probe traps
+   at the call instead.  Otherwise VLEN is known and the accumulator type
+   has no lambda at it, or one that `-mrvv-ime-lambda=' does not allow:
+   warn, and emit a trap in place of the instruction, so that the
+   program fails only if the call is executed.  */
+
+static bool
+ime_geometry_available_p (function_expander &e)
+{
+  if (!BYTES_PER_RISCV_VECTOR.is_constant ())
+    return true;
+  machine_mode mode = e.vector_mode ();
+  HOST_WIDE_INT vlen = BYTES_PER_RISCV_VECTOR.to_constant () * 8;
+  int mul_c
+    = exact_div (GET_MODE_SIZE (mode), BYTES_PER_RISCV_VECTOR).to_constant ();
+  int lambda_log2
+    = ime_static_lambda_log2 (GET_MODE_UNIT_BITSIZE (mode), mul_c);
+  if (lambda_log2 == -2)
+    warning_at (EXPR_LOCATION (e.exp), 0,
+		"%qD has no %<lambda%> at %<VLEN%>=%wd and traps if it is "
+		"executed", e.fndecl, vlen);
+  else if (!riscv_ime_lambda_supported_p (1 << lambda_log2))
+    warning_at (EXPR_LOCATION (e.exp), 0,
+		"%qD requires %<lambda=%d%>, which is not in the set allowed "
+		"by %<-mrvv-ime-lambda=%>, and traps if it is executed",
+		e.fndecl, 1 << lambda_log2);
+  else
+    return true;
+  expand_builtin_trap ();
+  return false;
+}
+
 /* IME integer matrix multiply-accumulate: vmmacc.vv, vwmmacc.vv,
    vqmmacc.vv and v8wmmacc.vv.  One object covers every variant of an
    instruction.  The input signedness picks the UNSPEC, which the vsetvl
@@ -3025,6 +3059,8 @@ public:
     ime_int_input in;
     gcc_assert (ime_int_mmacc_input (e, &in));
     int unspec = m_unspecs[in.sign];
+    if (!ime_geometry_available_p (e))
+      return expand_normal (CALL_EXPR_ARG (e.exp, 0));
     maybe_emit_ime_runtime_vtype (e, e.vector_mode (),
 				  /* is_tile_op = */ false,
 				  ime_unspec_altfmt_a (unspec),
@@ -3166,6 +3202,8 @@ public:
     int bs = e.variant;
     if (bs)
       check_ime_mx_lambda (e);
+    if (!ime_geometry_available_p (e))
+      return expand_normal (CALL_EXPR_ARG (e.exp, 0));
     maybe_emit_ime_runtime_vtype (e, e.vector_mode (),
 				  /* is_tile_op = */ false,
 				  af.a, af.b, af.val, bs == 16);
