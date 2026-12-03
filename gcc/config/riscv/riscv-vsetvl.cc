@@ -399,32 +399,6 @@ vsetvl_insn_p (rtx_insn *rinsn)
 	  || INSN_CODE (rinsn) == CODE_FOR_vsetvlsi);
 }
 
-/* Return true if RINSN is `@riscv_vsetvl_preserve_lambda<mode>'.
-
-   Semantically this is BOTH a vtype source (writes vtype with known
-   SEW/LMUL/ta/ma encoded in its const_int operand 2) AND a vtype sink
-   in the sense that its run-time value depends on the live vtype.lambda
-   field -- any plain vsetvli placed upstream of it would WARL-clobber
-   that lambda and corrupt the merge.
-
-   The pass's "modify-or-skip" path is gated by `vsetvl_insn_p' (which
-   hardcodes the two CODE_FOR_vsetvl<di,si> values).  preserve_lambda
-   is not such a plain vsetvl -- changing it via `change_vsetvl_insn'
-   would replace it with `gen_vsetvl(...)' which loses the lambda
-   merge, so we never want to take the modify branch.  Likewise we
-   must never take the "insert vsetvl before" branch for preserve_lambda
-   in `emit_vsetvl': that would lift a plain vsetvli above the csrr
-   that reads the live lambda.  This predicate gates those sites.  */
-static bool
-is_preserve_lambda_p (rtx_insn *rinsn)
-{
-  if (!rinsn)
-    return false;
-  int code = recog_memoized (rinsn);
-  return (code == CODE_FOR_riscv_vsetvl_preserve_lambdadi
-	  || code == CODE_FOR_riscv_vsetvl_preserve_lambdasi);
-}
-
 /* Return true if RINSN is an IME vsetvl, `@vsetvl_ime<mode>' or
    `@vsetvl_ime_reg<mode>'.  */
 static bool
@@ -593,11 +567,9 @@ calculate_vlmul (unsigned int sew, unsigned int ratio)
 
 /* Decode a static vtype const_int (the form built by
    `compute_static_vtype_without_lambda' and consumed by
-   `@vsetvl_ime<mode>' / `@riscv_vsetvl_preserve_lambda<mode>') into
-   the SEW/LMUL/ta/ma fields the rest of the pass works with.  The
-   lambda field is *not* decoded -- the caller decides whether that
-   came from the const (vsetvl_ime) or from the runtime csrr-and-merge
-   (preserve_lambda).  Returns false if VTYPE_CONST encodes a SEW
+   `@vsetvl_ime<mode>' / `@vsetvl_ime_request<mode>') into the
+   SEW/LMUL/ta/ma fields the rest of the pass works with.  The lambda
+   field is *not* decoded.  Returns false if VTYPE_CONST encodes a SEW
    value out of range.  */
 
 static bool
@@ -1102,79 +1074,42 @@ unpack_ime_req (HOST_WIDE_INT p)
   return r;
 }
 
-/* Compute log2(lambda) for an IME instruction with the given accumulator
-   SEW_BITS and register-group multiplier MUL_C, using the compile-time
-   knowledge of VLEN (if any).  Returns:
+/* What the pass knows about vtype.lambda at a point.
 
-     >= 0 : the log2 of the required lambda (so lambda = 1 << result);
-	    lambda is always in {1, 2, 4, 8, 16, 32, 64} so the result is
-	    in the range [0, 6].
-     -1   : VLEN is not compile-time known; the caller must emit a
-	    runtime computation.
-     -2   : the (VLEN, SEW, MUL_C) triple cannot yield an integer lambda.
-	    The caller must raise a diagnostic.  */
+   A lambda is established by a request: a `__riscv_vsetlambda' or a
+   vsetvl that writes the lambda field.  The hardware answers a request
+   for the SEW that vtype has at that moment, as lambda support is a
+   function of (VLEN, SEW), and a vsetvl that changes SEW may replace the
+   lambda by another one.  So the state holds the request, the SEW of
+   vtype, and whether the lambda is still the answer to the request:
 
-static int
-compute_ime_lambda_log2 (int sew_bits, int mul_c)
-{
-  if (!BYTES_PER_RISCV_VECTOR.is_constant ())
-    return -1;
+     NOT_TOUCHED      The dataflow has not reached the point.
+     DEFINED          The request was for the known lambda 1 << KNOWN_LOG2,
+		      with KNOWN_LOG2 in [0, 6]: a constant
+		      `__riscv_vsetlambda' or a static IME vsetvl.
+     DEFINED_RUNTIME  The request was for a lambda unknown at compile time:
+		      a `__riscv_vsetlambda' with a run-time argument or
+		      with zero, which keeps or selects a lambda.
+     KILLED           No request is known: on entry to the function, and
+		      after a vsetvl with a vtype from a register, a call,
+		      an asm or any other write of vtype.
 
-  HOST_WIDE_INT vlenb = BYTES_PER_RISCV_VECTOR.to_constant ();
-  HOST_WIDE_INT vlen_bits = vlenb * 8;
-  HOST_WIDE_INT denom = (HOST_WIDE_INT) sew_bits * mul_c;
-  if (denom <= 0 || vlen_bits < denom || vlen_bits % denom != 0)
-    return -2;
-  HOST_WIDE_INT lambda_sq = vlen_bits / denom;
-  if (lambda_sq <= 0 || (lambda_sq & (lambda_sq - 1)) != 0)
-    return -2;
-  int log_sq = exact_log2 (lambda_sq);
-  if (log_sq < 0 || (log_sq & 1) != 0)
-    return -2;
-  int lambda_log2 = log_sq >> 1;
-  if (lambda_log2 < 0 || lambda_log2 > 6)
-    return -2;
-  return lambda_log2;
-}
+   SEW is the SEW of vtype, or zero if it is not known.  HOLDS is set for
+   DEFINED and DEFINED_RUNTIME while SEW has not changed since the request,
+   so that vtype.lambda is the answer to it; once SEW may have changed,
+   only the request is known, and an instruction that uses the lambda
+   needs the request to be made again at its SEW.  LMUL does not affect
+   lambda support.
 
-/* The effect of an instruction on vtype.lambda, and the lambda state
-   reaching an instruction:
-
-     NOT_TOUCHED      The instruction neither reads nor writes lambda.
-     USE_ONLY         It reads lambda without writing it, e.g. a read of
-		      vtype.
-     DEFINED(N)       It writes the known lambda 1 << KNOWN_LOG2, with
-		      KNOWN_LOG2 in [0, 6]: a constant `__riscv_vsetlambda'
-		      or a static IME vsetvl.
-     DEFINED_RUNTIME  It establishes a lambda unknown at compile time that
-		      later instructions must keep: a `__riscv_vsetlambda'
-		      with a run-time argument, or a vsetvl that keeps the
-		      current lambda (`@riscv_vsetvl_preserve_lambda<mode>').
-     KILLED           It may change lambda to an unknown value: any other
-		      vtype write, including a vsetvli that may re-clamp
-		      lambda, a call or an asm.
-
-   At a CFG join, NOT_TOUCHED is the identity and KILLED absorbs;
-   USE_ONLY, DEFINED(N) and DEFINED_RUNTIME survive only if both sides
-   agree, and everything else becomes KILLED.  */
+   At a CFG join, NOT_TOUCHED is the identity; two equal requests give
+   that request, which holds if it does on both sides; anything else is
+   KILLED.  SEW is known at a join if both sides agree on it.  */
 
 enum class lambda_state_kind : uint8_t
 {
   NOT_TOUCHED,
-  USE_ONLY,
-  DEFINED,          /* Static value known: lambda = 1 << known_log2.  */
-  DEFINED_RUNTIME,  /* User established a runtime lambda (via a
-		       __riscv_vsetlambda call whose argument is not
-		       a compile-time constant): vtype.lambda
-		       currently holds the user's chosen value, but
-		       that value is unknown to the compiler.  The
-		       pass-side emitter for lambda-using consumers
-		       treats this distinctly from KILLED: rather
-		       than emitting a plain vsetvli (which would
-		       WARL-clobber lambda), it emits a sequence that
-		       reads vtype.lambda dynamically and merges it
-		       with the consumer's static (SEW, LMUL, ta, ma).
-		       See `@riscv_vsetvl_preserve_lambda<mode>'.  */
+  DEFINED,
+  DEFINED_RUNTIME,
   KILLED
 };
 
@@ -1182,250 +1117,179 @@ struct lambda_state
 {
   lambda_state_kind kind;
   int8_t known_log2;  /* Valid iff kind == DEFINED; range [0, 6].  */
+  uint8_t sew;
+  bool holds;
 
-  lambda_state () : kind (lambda_state_kind::NOT_TOUCHED), known_log2 (-1) {}
+  lambda_state ()
+    : kind (lambda_state_kind::NOT_TOUCHED), known_log2 (-1), sew (0),
+      holds (false)
+  {}
 
-  static lambda_state make_use_only ()
-  {
-    lambda_state s;
-    s.kind = lambda_state_kind::USE_ONLY;
-    return s;
-  }
-
-  static lambda_state make_killed ()
+  static lambda_state make_killed (uint8_t sew = 0)
   {
     lambda_state s;
     s.kind = lambda_state_kind::KILLED;
+    s.sew = sew;
     return s;
   }
 
-  static lambda_state make_defined (int log2)
+  static lambda_state make_defined (int log2, uint8_t sew)
   {
     gcc_assert (log2 >= 0 && log2 <= 6);
     lambda_state s;
     s.kind = lambda_state_kind::DEFINED;
     s.known_log2 = (int8_t) log2;
+    s.sew = sew;
+    s.holds = true;
     return s;
   }
 
-  static lambda_state make_defined_runtime ()
+  static lambda_state make_defined_runtime (uint8_t sew)
   {
     lambda_state s;
     s.kind = lambda_state_kind::DEFINED_RUNTIME;
+    s.sew = sew;
+    s.holds = true;
     return s;
+  }
+
+  /* True if a request is known.  */
+  bool request_p () const
+  {
+    return (kind == lambda_state_kind::DEFINED
+	    || kind == lambda_state_kind::DEFINED_RUNTIME);
+  }
+
+  /* True if O is the same request, whether it holds or not.  */
+  bool same_request_p (const lambda_state &o) const
+  {
+    return (request_p () && kind == o.kind && known_log2 == o.known_log2);
   }
 
   bool operator== (const lambda_state &o) const
   {
-    if (kind != o.kind)
-      return false;
-    if (kind == lambda_state_kind::DEFINED)
-      return known_log2 == o.known_log2;
-    return true;
+    return (kind == o.kind && known_log2 == o.known_log2 && sew == o.sew
+	    && holds == o.holds);
   }
   bool operator!= (const lambda_state &o) const { return !(*this == o); }
 
-  /* CFG-join merge of two reach-states.  Identity is NOT_TOUCHED;
-     absorbing element is KILLED; two DEFINED with the same log2
-     survive; two DEFINED_RUNTIME survive; mixing static and runtime
-     DEFs degrades to KILLED (we cannot prove they refer to the same
-     runtime value); everything else degrades to KILLED.  */
+  /* The state after a vsetvl that sets SEW to NEW_SEW, zero if unknown,
+     and does not request a lambda: the hardware keeps the lambda only if
+     SEW does not change.  */
+  lambda_state after_sew (uint8_t new_sew) const
+  {
+    if (new_sew != 0 && new_sew == sew)
+      return *this;
+    lambda_state s = request_p () ? *this : make_killed ();
+    s.sew = new_sew;
+    s.holds = false;
+    return s;
+  }
+
+  /* The state at a CFG join of A and B.  */
   static lambda_state merge (const lambda_state &a, const lambda_state &b)
   {
     if (a.kind == lambda_state_kind::NOT_TOUCHED)
       return b;
     if (b.kind == lambda_state_kind::NOT_TOUCHED)
       return a;
-    if (a.kind == lambda_state_kind::KILLED
-	|| b.kind == lambda_state_kind::KILLED)
-      return make_killed ();
-    if (a.kind == lambda_state_kind::USE_ONLY
-	&& b.kind == lambda_state_kind::USE_ONLY)
-      return make_use_only ();
-    if (a.kind == lambda_state_kind::DEFINED
-	&& b.kind == lambda_state_kind::DEFINED
-	&& a.known_log2 == b.known_log2)
-      return a;
-    if (a.kind == lambda_state_kind::DEFINED_RUNTIME
-	&& b.kind == lambda_state_kind::DEFINED_RUNTIME)
-      return make_defined_runtime ();
-    /* DEFINED ⊓ USE_ONLY, DEFINED(N) ⊓ DEFINED(M ≠ N), and any mix
-       of DEFINED and DEFINED_RUNTIME all degrade to KILLED.  */
-    return make_killed ();
+    lambda_state s = a.same_request_p (b) ? a : make_killed ();
+    s.sew = a.sew == b.sew ? a.sew : 0;
+    s.holds = s.request_p () && a.holds && b.holds;
+    return s;
   }
 };
 
-/* Classify RINSN's effect on vtype.lambda.  This is per-insn local
-   classification only -- it does not look at predecessor reach-state.
-   The merge logic in `lambda_state::merge' handles join points.
-
-   Returns NOT_TOUCHED for the vast majority of insns; the interesting
-   cases are vsetlambda installs (DEFINED) and any other vtype-writing
-   insn (KILLED).  */
-
-static lambda_state
-classify_lambda_effect (rtx_insn *rinsn)
-{
-  if (!NONDEBUG_INSN_P (rinsn))
-    return lambda_state ();
-
-  /* The vsetlambda install pattern carries its 3-bit encoding as the
-     second operand of the UNSPECV_VSETLAMBDA unspec_volatile.  Three
-     cases:
-       - enc in 1..7: compile-time-constant arg, lambda statically
-		      known to be 1 << (enc - 1) -> DEFINED.
-       - enc == 0:    runtime arg.  The user has established *some*
-		      lambda (the value of their runtime expression),
-		      but the compiler does not know what.  This
-		      differs from KILLED: a subsequent lambda-using
-		      consumer can still observe the user's lambda if
-		      the pass uses a vtype-preserving sequence to set
-		      up SEW/LMUL -> DEFINED_RUNTIME.
-       - anything else: shouldn't happen given the IN_RANGE
-		      condition on the MD pattern; fall back to
-		      KILLED defensively.  */
-  int code = INSN_CODE (rinsn);
-  if (code == CODE_FOR_riscv_vsetlambda_installdi
-      || code == CODE_FOR_riscv_vsetlambda_installsi)
-    {
-      extract_insn_cached (rinsn);
-      rtx hint = recog_data.operand[1];
-      if (CONST_INT_P (hint))
-	{
-	  HOST_WIDE_INT enc = INTVAL (hint);
-	  if (enc >= 1 && enc <= 7)
-	    return lambda_state::make_defined ((int) enc - 1);
-	  if (enc == 0)
-	    return lambda_state::make_defined_runtime ();
-	}
-      return lambda_state::make_killed ();
-    }
-
-  /* The static-VLEN IME auto-emission `@vsetvl_ime<mode>' encodes the
-     full vtype (including the 3-bit lambda field) as a const_int in
-     operand 2.  Decode it so that a later instruction that uses lambda
-     sees DEFINED(N) rather than KILLED.
-
-     The runtime-VLEN `@vsetvl_ime_reg<mode>' takes vtype in a register
-     instead of a const_int, so we cannot statically extract lambda;
-     it stays KILLED.  */
-  if (code == CODE_FOR_vsetvl_imedi || code == CODE_FOR_vsetvl_imesi)
-    {
-      extract_insn_cached (rinsn);
-      rtx vtype = recog_data.operand[2];
-      if (CONST_INT_P (vtype))
-	{
-	  int xlen = GET_MODE_BITSIZE (Pmode);
-	  HOST_WIDE_INT v = INTVAL (vtype);
-	  int enc = (int) ((unsigned HOST_WIDE_INT) v >> (xlen - 4)) & 7;
-	  if (enc >= 1 && enc <= 7)
-	    return lambda_state::make_defined (enc - 1);
-	}
-      return lambda_state::make_killed ();
-    }
-
-  /* `@riscv_vsetvl_preserve_lambda<mode>' reads vtype.lambda at run
-     time and writes the new vtype with the live lambda field merged
-     in.  This is a vtype DEF in dataflow terms, but a USE_ONLY of
-     lambda (the user's lambda value flows through unchanged): classify
-     as DEFINED_RUNTIME so subsequent lambda-USE consumers can elide
-     redundant lambda-preserving vsetvls.  */
-  if (code == CODE_FOR_riscv_vsetvl_preserve_lambdadi
-      || code == CODE_FOR_riscv_vsetvl_preserve_lambdasi)
-    return lambda_state::make_defined_runtime ();
-
-  /* Anything else that writes VTYPE_REGNUM is a may-DEF of lambda.
-     This includes plain vsetvli/vsetivli (WARL re-clamp on SEW/LMUL
-     change), register-form vsetvl, the runtime-VLEN IME helper
-     `@vsetvl_ime_reg<mode>', and asm clobbers.  */
-  df_ref def;
-  for (def = DF_INSN_DEFS (rinsn); def; def = DF_REF_NEXT_LOC (def))
-    if (DF_REF_REGNO (def) == VTYPE_REGNUM)
-      return lambda_state::make_killed ();
-
-  /* Calls and asm conservatively kill vtype (the existing pass already
-     treats them as full vtype clobbers; mirror that here).  */
-  if (CALL_P (rinsn) || (GET_CODE (PATTERN (rinsn)) == ASM_OPERANDS))
-    return lambda_state::make_killed ();
-
-  return lambda_state ();
-}
-
-/* Return the lambda_state reaching CONSUMER: the effect of the last
-   instruction before it in its block that touches vtype.lambda, or the
-   lambda dataflow's entry state for the block if there is none.  The
-   walk is bounded; if it gives up inside the block, the state is
-   KILLED.  */
-static lambda_state lambda_reach_before (rtx_insn *consumer);
-
-/* Return the dataflow's entry state for BB, or NOT_TOUCHED if no
-   dataflow has been computed.  */
-static lambda_state lambda_reach_at_block_entry (basic_block);
-
-/* Return true if RINSN is a USE of vtype.lambda -- i.e. an IME tile
-   load/store or multiply-accumulate.  Such an insn must not have its
-   lambda silently clobbered by a vtype-config insn inserted between
-   the most recent DEF and itself.  */
-static bool insn_uses_lambda_p (rtx_insn *rinsn);
-
-static lambda_state
-lambda_reach_before (rtx_insn *consumer)
-{
-  const int max_walk = 64;
-  basic_block bb = BLOCK_FOR_INSN (consumer);
-  if (!bb)
-    return lambda_state ();
-
-  int steps = 0;
-  for (rtx_insn *p = PREV_INSN (consumer);
-       p && BLOCK_FOR_INSN (p) == bb;
-       p = PREV_INSN (p))
-    {
-      if (!NONDEBUG_INSN_P (p))
-	continue;
-      if (++steps > max_walk)
-	return lambda_state::make_killed ();
-      lambda_state s = classify_lambda_effect (p);
-      if (s.kind != lambda_state_kind::USE_ONLY
-	  && s.kind != lambda_state_kind::NOT_TOUCHED)
-	return s;
-    }
-  return lambda_reach_at_block_entry (bb);
-}
-/* True for IME tile loads/stores and multiply-accumulates -- the
-   insns that consume vtype.lambda implicitly.  */
+/* Return true if RINSN writes vtype or may do so, and with it
+   vtype.lambda.  */
 
 static bool
-insn_uses_lambda_p (rtx_insn *rinsn)
+lambda_writer_p (rtx_insn *rinsn)
 {
   if (!NONDEBUG_INSN_P (rinsn))
     return false;
-  if (recog_memoized (rinsn) < 0)
-    return false;
-  return (get_attr_requires_ime_vtype (rinsn) == REQUIRES_IME_VTYPE_YES
-	  || get_attr_ime_tile (rinsn) == IME_TILE_YES);
+  return (reg_set_p (regno_reg_rtx[VTYPE_REGNUM], rinsn)
+	  || CALL_P (rinsn)
+	  || GET_CODE (PATTERN (rinsn)) == ASM_OPERANDS);
 }
 
-/* Forward CFG dataflow for the lambda lattice.
+/* Return the lambda state after RINSN, given the state IN before it.
+   Every vsetvl of the function must have been emitted, as an instruction
+   that only uses vtype leaves the state alone.  */
 
-   Computes a per-block entry `lambda_state' via a worklist iteration
-   to fixpoint, merged at CFG joins by `lambda_state::merge'.  The
-   transfer function within a block is `classify_lambda_effect' applied
-   to each insn in order.
+static lambda_state
+lambda_transfer (rtx_insn *rinsn, const lambda_state &in)
+{
+  if (!lambda_writer_p (rinsn))
+    return in;
 
-   Two consumers:
+  int code = recog_memoized (rinsn);
 
-     (a) `lambda_reach_before': when the walk back from an instruction
-	 reaches the start of its block, the entry state of the block
-	 decides.
+  /* `__riscv_vsetlambda' rewrites the lambda field and keeps the other
+     fields of vtype, and so does the pass when it makes a request again.
+     The second operand is the encoding of a constant nonzero request, or
+     zero for a run-time or a zero request.  */
+  if (code == CODE_FOR_riscv_vsetlambda_installdi
+      || code == CODE_FOR_riscv_vsetlambda_installsi
+      || code == CODE_FOR_vsetlambda_requestdi
+      || code == CODE_FOR_vsetlambda_requestsi)
+    {
+      extract_insn_cached (rinsn);
+      HOST_WIDE_INT enc = INTVAL (recog_data.operand[1]);
+      if (enc >= 1 && enc <= 7)
+	return lambda_state::make_defined ((int) enc - 1, in.sew);
+      return lambda_state::make_defined_runtime (in.sew);
+    }
 
-     (b) Vsetlambda DCE: while computing each block's exit state, an
-	 install whose target encoding matches the running state is
-	 redundant; collected into M_DEAD_INSTALLS for removal by the
-	 pass.
+  /* `@vsetvl_ime<mode>' and `@vsetvl_ime_request<mode>' have the vtype
+     as a constant.  The former requests the lambda in it, if any; the
+     latter makes the kept run-time request again.  */
+  bool ime_p = code == CODE_FOR_vsetvl_imedi || code == CODE_FOR_vsetvl_imesi;
+  if (ime_p
+      || code == CODE_FOR_vsetvl_ime_requestdi
+      || code == CODE_FOR_vsetvl_ime_requestsi)
+    {
+      extract_insn_cached (rinsn);
+      HOST_WIDE_INT vtype = INTVAL (recog_data.operand[2]);
+      uint8_t sew;
+      vlmul_type vlmul;
+      bool ta, ma;
+      if (!decode_static_vtype_const (vtype, &sew, &vlmul, &ta, &ma))
+	return lambda_state::make_killed ();
+      int enc = ((unsigned HOST_WIDE_INT) vtype
+		 >> (GET_MODE_BITSIZE (Pmode) - 4)) & 7;
+      if (!ime_p)
+	return lambda_state::make_defined_runtime (sew);
+      if (enc != 0)
+	return lambda_state::make_defined (enc - 1, sew);
+      return in.after_sew (sew);
+    }
 
-   The lattice is finite, so the iteration terminates; typical control
-   flow needs one or two sweeps.
+  /* `@vsetvl_ime_reg<mode>' takes the vtype from a register; its SEW is
+     that of its IME demand, if it has one.  */
+  if (code == CODE_FOR_vsetvl_ime_regdi || code == CODE_FOR_vsetvl_ime_regsi)
+    {
+      extract_insn_cached (rinsn);
+      return lambda_state::make_killed
+	(unpack_ime_req (INTVAL (recog_data.operand[3])).sew);
+    }
+
+  /* A vsetvli keeps the lambda if it does not change SEW.  */
+  if (code == CODE_FOR_vsetvldi || code == CODE_FOR_vsetvlsi
+      || code == CODE_FOR_vsetvl_discard_resultdi
+      || code == CODE_FOR_vsetvl_discard_resultsi
+      || code == CODE_FOR_vsetvl_vtype_change_only)
+    return in.after_sew (::get_sew (rinsn));
+
+  /* A call, an asm or any other write of vtype.  */
+  return lambda_state::make_killed ();
+}
+
+/* Forward dataflow for the lambda state: the state at the start of each
+   block, from `lambda_transfer' within a block and `lambda_state::merge'
+   at a join, iterated to the fixpoint.  It also finds the
+   `__riscv_vsetlambda' installs that request a lambda which holds
+   already; those are dead.
 
    Gated by `-mtrack-user-lambda' (default on).  */
 
@@ -1437,10 +1301,8 @@ public:
   const auto_vec<rtx_insn *> &dead_installs () const { return m_dead_installs; }
 
 private:
-  /* Apply the block's insn-by-insn transfer function starting from
-     IN; return the resulting exit state and (side effect) populate
-     M_DEAD_INSTALLS with installs that found their target value
-     already established at the install point.  */
+  /* Return the state at the end of BB given the state IN at its start;
+     if COLLECT_DEAD, add the dead installs of BB to M_DEAD_INSTALLS.  */
   lambda_state transfer_block (basic_block bb, lambda_state in,
 			       bool collect_dead);
 
@@ -1464,37 +1326,18 @@ lambda_dataflow::transfer_block (basic_block bb, lambda_state in,
   rtx_insn *insn;
   FOR_BB_INSNS (bb, insn)
     {
-      if (!NONDEBUG_INSN_P (insn))
-	continue;
-      lambda_state s = classify_lambda_effect (insn);
-      switch (s.kind)
-	{
-	case lambda_state_kind::NOT_TOUCHED:
-	  break;
-	case lambda_state_kind::USE_ONLY:
-	  /* Pure read: leaves the tracked DEF alone.  Drops a stale
-	     KILLED into nothing -- a `csrr vtype' following an
-	     unknown vtype write doesn't suddenly know what the
-	     value is.  */
-	  break;
-	case lambda_state_kind::DEFINED:
-	  /* If the install writes the same lambda that is already
-	     guaranteed at this point, it is dead.  */
-	  if (collect_dead
-	      && cur.kind == lambda_state_kind::DEFINED
-	      && cur.known_log2 == s.known_log2)
-	    m_dead_installs.safe_push (insn);
-	  cur = s;
-	  break;
-	case lambda_state_kind::DEFINED_RUNTIME:
-	  /* A runtime install establishes some lambda; we can never
-	     prove two runtime installs share a value, so no DCE.  */
-	  cur = s;
-	  break;
-	case lambda_state_kind::KILLED:
-	  cur = s;
-	  break;
-	}
+      lambda_state next = lambda_transfer (insn, cur);
+      /* An install is dead if it requests the known lambda that holds
+	 before it.  A run-time request is never known to be the same as
+	 an earlier one.  */
+      if (collect_dead
+	  && next.kind == lambda_state_kind::DEFINED
+	  && cur.holds
+	  && next == cur
+	  && (INSN_CODE (insn) == CODE_FOR_riscv_vsetlambda_installdi
+	      || INSN_CODE (insn) == CODE_FOR_riscv_vsetlambda_installsi))
+	m_dead_installs.safe_push (insn);
+      cur = next;
     }
   return cur;
 }
@@ -1502,27 +1345,21 @@ lambda_dataflow::transfer_block (basic_block bb, lambda_state in,
 void
 lambda_dataflow::run ()
 {
-  /* Single sweep first: seed entry states from prev exit (or
-     NOT_TOUCHED for blocks not yet seen) in reverse postorder.
-     Then iterate to fixpoint.  */
   basic_block bb;
+  m_entry.empty ();
+  m_exit.empty ();
+
+  /* Nothing is known about the lambda on entry to the function.  */
+  m_exit.put (ENTRY_BLOCK_PTR_FOR_FN (cfun), lambda_state::make_killed ());
 
   auto compute_entry = [&] (basic_block b) -> lambda_state {
-    if (b == ENTRY_BLOCK_PTR_FOR_FN (cfun))
-      return lambda_state ();
     lambda_state acc;
-    bool any = false;
     edge e;
     edge_iterator ei;
     FOR_EACH_EDGE (e, ei, b->preds)
-      {
-	const lambda_state *p = m_exit.get (e->src);
-	if (!p)
-	  continue;
-	acc = any ? lambda_state::merge (acc, *p) : *p;
-	any = true;
-      }
-    return any ? acc : lambda_state ();
+      if (const lambda_state *p = m_exit.get (e->src))
+	acc = lambda_state::merge (acc, *p);
+    return acc;
   };
 
   /* Worklist: blocks whose entry state must be recomputed.  The
@@ -1562,28 +1399,10 @@ lambda_dataflow::run ()
 	}
     }
 
-  /* Final sweep with collect_dead=true: now that entry states are at
-     fixpoint, the in-block transfer can identify redundant installs
-     reliably.  */
+  /* With the entry states at the fixpoint, find the dead installs.  */
   m_dead_installs.truncate (0);
   FOR_EACH_BB_FN (bb, cfun)
-    {
-      lambda_state in = compute_entry (bb);
-      transfer_block (bb, in, /*collect_dead=*/true);
-    }
-}
-
-/* Singleton lambda dataflow used by the elision and DCE paths.  Set
-   up by `pass_vsetvl::execute' before any IME emission, cleared at
-   pass end.  */
-static lambda_dataflow *g_lambda_df;
-
-static lambda_state
-lambda_reach_at_block_entry (basic_block bb)
-{
-  if (!g_lambda_df)
-    return lambda_state ();
-  return g_lambda_df->entry_state_of (bb);
+    transfer_block (bb, entry_state_of (bb), /*collect_dead=*/true);
 }
 
 /* Extract the IME vtype requirements for RINSN.  RINSN must have its
@@ -1676,8 +1495,8 @@ riscv_extract_ime_requirements (rtx_insn *rinsn)
      must be a whole number of registers.  */
   if (r.mul_c <= LMUL_8 || r.mul_c == LMUL_16)
     r.lambda_log2
-      = compute_ime_lambda_log2 (r.sew,
-				 r.mul_c == LMUL_16 ? 16 : 1 << r.mul_c);
+      = ime_static_lambda_log2 (r.sew,
+				r.mul_c == LMUL_16 ? 16 : 1 << r.mul_c);
   else
     r.lambda_log2 = -2;
 
@@ -1767,7 +1586,6 @@ private:
   rtx m_ime_vtype;
 
   /* The effect of the instruction on vtype.lambda, set by `parse_insn'.  */
-  lambda_state m_lambda;
 
 public:
   vsetvl_info ()
@@ -1823,9 +1641,6 @@ public:
   void set_ime_req (const ime_vtype_req &r) { m_ime_req = r; }
   ime_demand_type get_ime_demand () const { return m_ime_demand; }
   void set_ime_demand (ime_demand_type demand) { m_ime_demand = demand; }
-
-  const lambda_state &get_lambda () const { return m_lambda; }
-  void set_lambda (const lambda_state &l) { m_lambda = l; }
 
   bool has_imm_avl () const { return m_avl && CONST_INT_P (m_avl); }
   bool has_vlmax_avl () const { return vlmax_avl_p (m_avl); }
@@ -1969,41 +1784,27 @@ public:
        insert a vsetvli after it that clobbers the lambda.
      - `@read_vtype<mode>' only reads vtype; the state stays
        uninitialized.
-     - `@riscv_vsetvl_preserve_lambda<mode>' and the IME vsetvls
-       (`@vsetvl_ime<mode>', `@vsetvl_ime_reg<mode>') are valid vsetvl
-       sources whose SEW, LMUL and policy come from the static vtype in
-       operand 2, or for `vsetvl_ime_reg' from the IME demand.  The IME
-       vsetvls carry their packed IME demand in operand 3; zero means
-       none (a lambda-preserving vsetvl for a non-IME instruction).  The
-       `is_preserve_lambda_p' checks keep the pass from changing a
-       preserve_lambda or inserting a vsetvl before it.  */
+     - The IME vsetvls (`@vsetvl_ime<mode>', `@vsetvl_ime_reg<mode>')
+       are valid vsetvl sources whose SEW, LMUL and policy come from the
+       static vtype in operand 2, or for `vsetvl_ime_reg' from the IME
+       demand.  They carry their packed IME demand in operand 3.  */
   bool parse_ime_helper_insn (rtx_insn *rinsn)
   {
     int code = recog_memoized (rinsn);
     if (code == CODE_FOR_riscv_vsetlambda_installdi
 	|| code == CODE_FOR_riscv_vsetlambda_installsi)
-      {
-	m_lambda = classify_lambda_effect (rinsn);
-	return true;
-      }
+      return true;
     if (code == CODE_FOR_read_vtypedi || code == CODE_FOR_read_vtypesi)
-      {
-	m_lambda = lambda_state::make_use_only ();
-	return true;
-      }
+      return true;
 
-    bool preserve_p = (code == CODE_FOR_riscv_vsetvl_preserve_lambdadi
-		       || code == CODE_FOR_riscv_vsetvl_preserve_lambdasi);
     bool reg_p = (code == CODE_FOR_vsetvl_ime_regdi
 		  || code == CODE_FOR_vsetvl_ime_regsi);
-    if (!preserve_p && !reg_p
+    if (!reg_p
 	&& code != CODE_FOR_vsetvl_imedi && code != CODE_FOR_vsetvl_imesi)
       return false;
 
     extract_insn_cached (rinsn);
-    ime_vtype_req req;
-    if (!preserve_p)
-      req = unpack_ime_req (INTVAL (recog_data.operand[3]));
+    ime_vtype_req req = unpack_ime_req (INTVAL (recog_data.operand[3]));
     bool ime_p = req.sew != 0;
     uint8_t sew = req.sew;
     vlmul_type vlmul = (vlmul_type) req.lmul;
@@ -2014,8 +1815,6 @@ public:
 					   &sew, &vlmul, &ta, &ma)))
       {
 	set_unknown ();
-	m_lambda = (preserve_p ? lambda_state::make_defined_runtime ()
-		    : lambda_state::make_killed ());
 	return true;
       }
 
@@ -2039,7 +1838,6 @@ public:
       }
     else
       normalize_demand (DEMAND_AVL_P | DEMAND_RATIO_P);
-    m_lambda = classify_lambda_effect (rinsn);
     return true;
   }
 
@@ -2086,7 +1884,6 @@ public:
 	parse_ime_requirements (rinsn);
 	m_ime_demand = ime_demand_type::ime_vtype;
       }
-    m_lambda = classify_lambda_effect (rinsn);
   }
 
   void parse_insn (insn_info *insn)
@@ -2104,8 +1901,6 @@ public:
     if (insn->is_call () || insn->is_asm ())
       {
 	set_unknown ();
-	/* Conservative: calls and asm may clobber vtype.lambda.  */
-	m_lambda = lambda_state::make_killed ();
 	return;
       }
 
@@ -2119,9 +1914,6 @@ public:
 	    || find_access (insn->defs (), VTYPE_REGNUM)))
       {
 	set_unknown ();
-	/* Any opaque vtype writer kills the tracked lambda value.  */
-	if (find_access (insn->defs (), VTYPE_REGNUM))
-	  m_lambda = lambda_state::make_killed ();
 	return;
       }
 
@@ -2170,8 +1962,6 @@ public:
 
     if (ime_required_p)
       parse_ime_requirements (insn->rtl ());
-
-    m_lambda = classify_lambda_effect (insn->rtl ());
 
     /* If merge operand is undef value, we prefer agnostic.  */
     int merge_op_idx = get_attr_merge_op_idx (insn->rtl ());
@@ -2508,9 +2298,10 @@ compute_static_vtype_without_lambda (const vsetvl_info &info, int xlen)
 
 /* Return a const_int rtx holding the full vtype value for an IME
    instruction with a static lambda, for the vtype operand of
-   `@vsetvl_ime<mode>', whose template loads it.  Return NULL_RTX after
-   reporting an error if the lambda is invalid or not allowed, and for a
-   runtime lambda, whose vtype the expander computes.  */
+   `@vsetvl_ime<mode>', whose template loads it.  Return NULL_RTX for a
+   runtime lambda, whose vtype the expander computes.  The expander emits
+   no instruction whose geometry has no lambda at a known VLEN, or a
+   lambda that `-mrvv-ime-lambda=' does not allow.  */
 
 static rtx
 emit_ime_vtype_build (const vsetvl_info &info)
@@ -2519,22 +2310,10 @@ emit_ime_vtype_build (const vsetvl_info &info)
   int xlen = GET_MODE_BITSIZE (Pmode);
   HOST_WIDE_INT static_val = compute_static_vtype_without_lambda (info, xlen);
 
-  if (r.lambda_log2 == -2)
-    {
-      sorry ("IME intrinsic: the %<(VLEN, SEW, MUL_C)%> combination does "
-	     "not yield a supported %<lambda%> value");
-      return NULL_RTX;
-    }
-
+  gcc_assert (r.lambda_log2 != -2);
   if (r.lambda_log2 >= 0)
     {
-      int lambda_val = 1 << r.lambda_log2;
-      if (!riscv_ime_lambda_supported_p (lambda_val))
-	{
-	  error ("IME intrinsic requires %<lambda=%d%> which is not in the "
-		 "set allowed by %<-mrvv-ime-lambda=%>", lambda_val);
-	  return NULL_RTX;
-	}
+      gcc_assert (riscv_ime_lambda_supported_p (1 << r.lambda_log2));
       /* Static lambda: the full vtype is a compile-time constant.  */
       return gen_int_mode (static_val | lambda_vtype_bits (r.lambda_log2),
 			   Pmode);
@@ -2610,6 +2389,18 @@ gen_ime_vsetvl (const vsetvl_info &info, rtx_insn *consumer,
   return gen_vsetvl_ime (Pmode, dest, avl, vtype, ime_pack);
 }
 
+/* Return the operand of the tile load or store RINSN that holds the
+   run-time lambda request: a register, or zero if the function makes no
+   such request.  It is operand 10 of a tile load and operand 7 of a tile
+   store.  */
+
+static rtx
+tile_lambda_request (rtx_insn *rinsn)
+{
+  extract_insn_cached (rinsn);
+  return recog_data.operand[get_attr_type (rinsn) == TYPE_VLDS ? 10 : 7];
+}
+
 /* Return true if RINSN is a tile load or store that takes its lambda
    from vtype, i.e. has no `_L{N}' immediate.  */
 
@@ -2619,103 +2410,385 @@ tile_takes_vtype_lambda_p (rtx_insn *rinsn)
   if (get_attr_ime_tile (rinsn) != IME_TILE_YES)
     return false;
   extract_insn_cached (rinsn);
-  /* The lambda immediate is operand 9 of a tile load and operand 6 of a
-     tile store.  */
+  /* The lambda immediate is in the low eight bits of operand 9 of a tile
+     load and of operand 6 of a tile store.  */
   int idx = get_attr_type (rinsn) == TYPE_VLDS ? 9 : 6;
-  return recog_data.operand[idx] == const0_rtx;
+  return (INTVAL (recog_data.operand[idx]) & 0xff) == 0;
 }
 
-/* Return the log2 of the static lambda of the first IME
-   multiply-accumulate after RINSN in its block, or -1 if there is none
-   or an instruction before it sets or may change lambda.  */
+/* Scan the instructions of BB from P on for an IME multiply-accumulate
+   with no write of vtype before it other than by its own IME vsetvl.
+   Return 1 and set *REQ to its IME demand if there is one, 0 if vtype is
+   written first, and -1 if the block ends first.  */
 
 static int
-lambda_demanded_after (rtx_insn *rinsn)
+ime_demand_in_block (basic_block bb, rtx_insn *p, ime_vtype_req *req)
 {
-  basic_block bb = BLOCK_FOR_INSN (rinsn);
-  for (rtx_insn *p = NEXT_INSN (rinsn); p && BLOCK_FOR_INSN (p) == bb;
-       p = NEXT_INSN (p))
+  for (; p && p != NEXT_INSN (BB_END (bb)); p = NEXT_INSN (p))
     {
       if (!NONDEBUG_INSN_P (p))
 	continue;
       if (recog_memoized (p) >= 0
 	  && get_attr_requires_ime_vtype (p) == REQUIRES_IME_VTYPE_YES)
-	return MAX (riscv_extract_ime_requirements (p).lambda_log2, -1);
-      lambda_state s = classify_lambda_effect (p);
-      if (s.kind != lambda_state_kind::NOT_TOUCHED
-	  && s.kind != lambda_state_kind::USE_ONLY)
-	return -1;
+	{
+	  *req = riscv_extract_ime_requirements (p);
+	  return 1;
+	}
+      if (ime_vsetvl_insn_p (p))
+	{
+	  extract_insn_cached (p);
+	  *req = unpack_ime_req (INTVAL (recog_data.operand[3]));
+	  return req->sew != 0;
+	}
+      if (lambda_writer_p (p))
+	return 0;
     }
   return -1;
 }
 
-/* Return a vsetvl that writes VL for AVL to DEST and sets the vtype
-   fields STATIC_VTYPE while keeping the lambda REACH, which is DEFINED or
-   DEFINED_RUNTIME, emitting any setup before BEFORE.  A plain vsetvli
-   could change the lambda.  For a known lambda this is a
-   `@vsetvl_ime<mode>' with that lambda and no IME demand; for a runtime
-   lambda, `@riscv_vsetvl_preserve_lambda<mode>' merges the static fields
-   into the current vtype.  */
+/* Return true if an IME multiply-accumulate follows RINSN with no write
+   of vtype before it other than by its own IME vsetvl, and set *REQ to
+   its IME demand.  It has to be in the block of RINSN or in a successor
+   that only this block leads to, where it is after the check of a
+   run-time probe.  */
+
+static bool
+ime_demand_after (rtx_insn *rinsn, ime_vtype_req *req)
+{
+  basic_block bb = BLOCK_FOR_INSN (rinsn);
+  int found = ime_demand_in_block (bb, NEXT_INSN (rinsn), req);
+  if (found >= 0)
+    return found;
+  edge e;
+  edge_iterator ei;
+  FOR_EACH_EDGE (e, ei, bb->succs)
+    if (e->dest != EXIT_BLOCK_PTR_FOR_FN (cfun)
+	&& single_pred_p (e->dest)
+	&& ime_demand_in_block (e->dest, BB_HEAD (e->dest), req) == 1)
+      return true;
+  return false;
+}
+
+/* Return a vsetvl that writes VL for AVL to DEST, sets the vtype fields
+   STATIC_VTYPE and requests the lambda of WANT, emitting any setup
+   before BEFORE.  For a known lambda this is a `@vsetvl_ime<mode>' with
+   that lambda and no IME demand; for a run-time request it is a
+   `@vsetvl_ime_request<mode>' with REQUEST, the register that holds the
+   request.  DEST is null if VL is not needed.  Return NULL_RTX if the
+   request cannot be made.  */
 
 static rtx
-gen_lambda_preserving_vsetvl (rtx dest, rtx avl, HOST_WIDE_INT static_vtype,
-			      const lambda_state &reach, rtx_insn *before)
+gen_lambda_vsetvl (rtx dest, rtx avl, HOST_WIDE_INT static_vtype,
+		   const lambda_state &want, rtx request, rtx_insn *before)
 {
-  avl = ime_avl_operand (avl, before);
-  /* The destination is early-clobber, so it cannot share AVL's
-     register.  */
-  if (REG_P (avl) && REG_P (dest) && REGNO (avl) == REGNO (dest))
+  bool runtime_p = want.kind == lambda_state_kind::DEFINED_RUNTIME;
+  if (runtime_p && !REG_P (request))
+    return NULL_RTX;
+
+  /* The destination is early-clobber and holds the vtype, so that AVL
+     and the request must be in other registers; a constant AVL needs a
+     register as well, zero included, which as an operand would mean
+     VLMAX.  The two temporaries serve for the destination and the AVL.  */
+  unsigned int temps[2] = { RISCV_PROLOGUE_TEMP_REGNUM,
+			    RISCV_PROLOGUE_TEMP2_REGNUM };
+  auto free_temp = [&] () -> rtx
     {
-      rtx temp = gen_rtx_REG (Pmode, RISCV_PROLOGUE_TEMP_REGNUM);
+      for (unsigned int regno : temps)
+	if (!(dest && REGNO (dest) == regno)
+	    && !(REG_P (avl) && REGNO (avl) == regno)
+	    && !(runtime_p && REGNO (request) == regno))
+	  return gen_rtx_REG (Pmode, regno);
+      return NULL_RTX;
+    };
+  if (!dest && !(dest = free_temp ()))
+    return NULL_RTX;
+  if (CONST_INT_P (avl) || REGNO (avl) == REGNO (dest))
+    {
+      rtx temp = free_temp ();
+      if (!temp)
+	return NULL_RTX;
       emit_insn_before (gen_rtx_SET (temp, avl), before);
       avl = temp;
     }
-  if (reach.kind == lambda_state_kind::DEFINED)
-    return gen_vsetvl_ime (Pmode, dest, avl,
-			   gen_int_mode (static_vtype
-					 | lambda_vtype_bits (reach.known_log2),
-					 Pmode),
-			   const0_rtx);
-  gcc_assert (reach.kind == lambda_state_kind::DEFINED_RUNTIME);
-  return gen_riscv_vsetvl_preserve_lambda
-    (Pmode, dest, avl, gen_int_mode (static_vtype, Pmode),
-     gen_rtx_REG (Pmode, RISCV_PROLOGUE_TEMP2_REGNUM));
+  if (runtime_p)
+    return gen_vsetvl_ime_request (Pmode, dest, avl,
+				   gen_int_mode (static_vtype, Pmode),
+				   request);
+  return gen_vsetvl_ime (Pmode, dest, avl,
+			 gen_int_mode (static_vtype
+				       | lambda_vtype_bits (want.known_log2),
+				       Pmode),
+			 const0_rtx);
 }
 
-/* Return the vsetvl for INFO before RINSN, which is not an IME
-   multiply-accumulate.  Before an instruction that uses vtype.lambda,
-   while a lambda reaches it, a plain vsetvli could change the lambda, so
-   the vsetvl keeps it.  A tile load or store that takes its lambda from
-   vtype before any lambda is established uses the lambda of the
-   multiply-accumulate that follows it, so that the tile has the shape
-   that multiply-accumulate expects.  */
+/* VSETVL is the instruction before a tile load or store that needs the
+   lambda of WANT, a DEFINED or DEFINED_RUNTIME request; REQUEST is the
+   operand of the tile that holds a run-time request.  If VSETVL is a
+   vsetvli, replace it with a vsetvl that sets the same fields and
+   requests that lambda, and return true.  */
 
-static rtx
-gen_vsetvl_before (const vsetvl_info &info, rtx_insn *rinsn)
+static bool
+merge_lambda_into_vsetvl (rtx_insn *vsetvl, const lambda_state &want,
+			  rtx request)
 {
-  lambda_state reach;
-  if (insn_uses_lambda_p (rinsn))
+  int code = recog_memoized (vsetvl);
+  bool has_vl = code == CODE_FOR_vsetvldi || code == CODE_FOR_vsetvlsi;
+  if (!has_vl
+      && code != CODE_FOR_vsetvl_discard_resultdi
+      && code != CODE_FOR_vsetvl_discard_resultsi)
+    return false;
+
+  extract_insn_cached (vsetvl);
+  rtx dest = has_vl ? recog_data.operand[0] : NULL_RTX;
+  rtx avl = recog_data.operand[has_vl ? 1 : 0];
+  /* Without a destination, an AVL of x0 keeps VL.  */
+  if (!has_vl && REG_P (avl) && REGNO (avl) == X0_REGNUM)
+    return false;
+
+  HOST_WIDE_INT static_vtype
+    = static_vtype_bits (::get_sew (vsetvl), ::get_vlmul (vsetvl),
+			 tail_agnostic_p (vsetvl), mask_agnostic_p (vsetvl));
+  rtx pat = gen_lambda_vsetvl (dest, avl, static_vtype, want, request,
+			       vsetvl);
+  if (!pat)
+    return false;
+  rtx_insn *new_insn = emit_insn_before (pat, vsetvl);
+  if (dump_file)
     {
-      if (riscv_track_user_lambda)
-	reach = lambda_reach_before (rinsn);
-      if (reach.kind != lambda_state_kind::DEFINED
-	  && reach.kind != lambda_state_kind::DEFINED_RUNTIME
-	  && tile_takes_vtype_lambda_p (rinsn))
+      fprintf (dump_file, "  Replace vsetvl insn %d to set lambda:\n",
+	       INSN_UID (vsetvl));
+      print_rtl_single (dump_file, new_insn);
+    }
+  delete_insn (vsetvl);
+  return true;
+}
+
+/* Make the lambda request WANT again before the tile load or store
+   TILE, which has no vsetvli before it to make the request: rewrite the
+   lambda field of vtype in place.  REQUEST is the operand of TILE that
+   holds a run-time request.  Return true on success.  */
+
+static bool
+request_lambda_before (rtx_insn *tile, const lambda_state &want, rtx request)
+{
+  rtx scratch = gen_rtx_REG (Pmode, RISCV_PROLOGUE_TEMP_REGNUM);
+  rtx enc = const0_rtx;
+  if (want.kind == lambda_state_kind::DEFINED)
+    {
+      /* The first temporary is the scratch, the second has the field.  */
+      request = gen_rtx_REG (Pmode, RISCV_PROLOGUE_TEMP2_REGNUM);
+      emit_insn_before
+	(gen_rtx_SET (request,
+		      gen_int_mode (lambda_vtype_bits (want.known_log2),
+				    Pmode)),
+	 tile);
+      enc = GEN_INT (want.known_log2 + 1);
+    }
+  else if (!REG_P (request))
+    return false;
+  else if (REGNO (request) == REGNO (scratch))
+    scratch = gen_rtx_REG (Pmode, RISCV_PROLOGUE_TEMP2_REGNUM);
+
+  rtx_insn *new_insn
+    = emit_insn_before (gen_vsetlambda_request (Pmode, request, enc, scratch),
+			tile);
+  if (dump_file)
+    {
+      fprintf (dump_file, "  Request lambda before insn %d:\n",
+	       INSN_UID (tile));
+      print_rtl_single (dump_file, new_insn);
+    }
+  return true;
+}
+
+/* Return true if no instruction uses the vtype that the vsetvli VSETVL
+   sets: the next instruction of its block that refers to vtype is a
+   vsetvl that writes all of it.  */
+
+static bool
+vtype_dead_after_p (rtx_insn *vsetvl)
+{
+  basic_block bb = BLOCK_FOR_INSN (vsetvl);
+  rtx vtype = regno_reg_rtx[VTYPE_REGNUM];
+  for (rtx_insn *p = NEXT_INSN (vsetvl); p && BLOCK_FOR_INSN (p) == bb;
+       p = NEXT_INSN (p))
+    {
+      if (!NONDEBUG_INSN_P (p))
+	continue;
+      if (CALL_P (p) || GET_CODE (PATTERN (p)) == ASM_OPERANDS)
+	return false;
+      if (!reg_mentioned_p (vtype, PATTERN (p)))
+	continue;
+      int code = recog_memoized (p);
+      return (code == CODE_FOR_vsetvldi || code == CODE_FOR_vsetvlsi
+	      || code == CODE_FOR_vsetvl_discard_resultdi
+	      || code == CODE_FOR_vsetvl_discard_resultsi
+	      || code == CODE_FOR_vsetvl_vtype_change_only
+	      || code == CODE_FOR_vsetvl_imedi || code == CODE_FOR_vsetvl_imesi
+	      || code == CODE_FOR_vsetvl_ime_regdi
+	      || code == CODE_FOR_vsetvl_ime_regsi
+	      || code == CODE_FOR_vsetvl_ime_requestdi
+	      || code == CODE_FOR_vsetvl_ime_requestsi);
+    }
+  return false;
+}
+
+/* VSETVL is a vsetvli that changes the SEW of vtype from SEW, while a
+   requested lambda holds, which the hardware may then replace.  If only
+   the VL of VSETVL is used, as for a `__riscv_vsetvl' whose SEW and LMUL
+   no instruction demands, have it keep SEW with an LMUL of the same
+   ratio, which gives the same VL, and return true.  */
+
+static bool
+keep_sew_in_vsetvl (rtx_insn *vsetvl, uint8_t sew)
+{
+  int code = recog_memoized (vsetvl);
+  bool has_vl = code == CODE_FOR_vsetvldi || code == CODE_FOR_vsetvlsi;
+  if (!has_vl
+      && code != CODE_FOR_vsetvl_discard_resultdi
+      && code != CODE_FOR_vsetvl_discard_resultsi)
+    return false;
+  vlmul_type vlmul
+    = calculate_vlmul (sew, calculate_ratio (::get_sew (vsetvl),
+					     ::get_vlmul (vsetvl)));
+  if (vlmul == LMUL_RESERVED || !vtype_dead_after_p (vsetvl))
+    return false;
+
+  extract_insn_cached (vsetvl);
+  rtx sew_op = gen_int_mode (sew, Pmode);
+  rtx vlmul_op = gen_int_mode (vlmul, Pmode);
+  rtx ta = gen_int_mode (tail_agnostic_p (vsetvl), Pmode);
+  rtx ma = gen_int_mode (mask_agnostic_p (vsetvl), Pmode);
+  rtx pat = (has_vl
+	     ? gen_vsetvl (Pmode, recog_data.operand[0], recog_data.operand[1],
+			   sew_op, vlmul_op, ta, ma)
+	     : gen_vsetvl_discard_result (Pmode, recog_data.operand[0],
+					  sew_op, vlmul_op, ta, ma));
+  rtx_insn *new_insn = emit_insn_before (pat, vsetvl);
+  if (dump_file)
+    {
+      fprintf (dump_file, "  Replace vsetvl insn %d to keep SEW:\n",
+	       INSN_UID (vsetvl));
+      print_rtl_single (dump_file, new_insn);
+    }
+  delete_insn (vsetvl);
+  return true;
+}
+
+/* Give each tile load or store that takes its lambda from vtype the
+   lambda that was requested for it.  Nothing is needed while the lambda
+   holds: a vsetvli that does not change SEW keeps it.  Once SEW may have
+   changed, the hardware may have replaced the lambda and a vsetvli would
+   only ask for the lambda that vtype has, so the request is made again:
+   by the vsetvli before the tile if there is one, or else by a write of
+   the lambda field.  Before any request, such a tile load or store uses
+   the lambda of the multiply-accumulate that follows it, if that has
+   the same SEW, so that the tile has the shape that multiply-accumulate
+   expects.  A vsetvli of
+   which only the VL is used is kept from changing SEW in the first
+   place.  DF has the lambda state at the start of each block.  Return
+   true if an instruction changed, after which DF is out of date.  */
+
+static bool
+establish_tile_lambdas (lambda_dataflow &df)
+{
+  bool changed = false;
+  basic_block bb;
+  FOR_EACH_BB_FN (bb, cfun)
+    {
+      lambda_state cur = df.entry_state_of (bb);
+      rtx_insn *prev = nullptr;
+      rtx_insn *insn, *next;
+      for (insn = BB_HEAD (bb); insn != NEXT_INSN (BB_END (bb)); insn = next)
 	{
-	  int lambda_log2 = lambda_demanded_after (rinsn);
-	  if (lambda_log2 >= 0)
-	    reach = lambda_state::make_defined (lambda_log2);
+	  next = NEXT_INSN (insn);
+	  if (!NONDEBUG_INSN_P (insn))
+	    continue;
+	  if (recog_memoized (insn) >= 0 && tile_takes_vtype_lambda_p (insn))
+	    {
+	      lambda_state want = cur;
+	      /* The lambda of a multiply-accumulate gives the tile the shape
+		 that it expects only at its own SEW.  */
+	      ime_vtype_req req;
+	      if (!want.request_p ()
+		  && ime_demand_after (insn, &req)
+		  && req.lambda_log2 >= 0
+		  && req.sew == ::get_sew (insn))
+		{
+		  want = lambda_state::make_defined (req.lambda_log2, cur.sew);
+		  want.holds = false;
+		}
+	      /* The SEW of vtype is that of the tile here, so a lambda that
+		 holds is the answer to the request at that SEW.  */
+	      rtx request = tile_lambda_request (insn);
+	      if (want.request_p ()
+		  && !want.holds
+		  && ((prev && merge_lambda_into_vsetvl (prev, want, request))
+		      || request_lambda_before (insn, want, request)))
+		{
+		  changed = true;
+		  cur = want;
+		  cur.holds = true;
+		}
+	    }
+	  else if (cur.request_p ()
+		   && cur.holds
+		   && cur.sew != 0
+		   && lambda_transfer (insn, cur).sew != cur.sew
+		   && keep_sew_in_vsetvl (insn, cur.sew))
+	    {
+	      changed = true;
+	      prev = nullptr;
+	      continue;
+	    }
+	  cur = lambda_transfer (insn, cur);
+	  prev = insn;
 	}
     }
-  if (reach.kind != lambda_state_kind::DEFINED
-      && reach.kind != lambda_state_kind::DEFINED_RUNTIME)
-    return info.get_vsetvl_pat ();
-  return gen_lambda_preserving_vsetvl
-    (info.has_vl () ? info.get_vl ()
-     : gen_rtx_REG (Pmode, RISCV_PROLOGUE_TEMP_REGNUM),
-     info.get_avl (),
-     compute_static_vtype_without_lambda (info, GET_MODE_BITSIZE (Pmode)),
-     reach, rinsn);
+  return changed;
+}
+
+/* Warn about each tile load or store that takes its lambda from vtype,
+   has no lambda requested for it, and stands before a multiply-accumulate
+   with another SEW whose lambda cannot be selected at the SEW of the
+   tile: the tile then has another lambda than the multiply-accumulate.
+   With the lambda of the multiply-accumulate, VLEN is SEW * MUL_C *
+   lambda^2, so that at the SEW of the tile that lambda would need an
+   EMUL of SEW * MUL_C over the SEW of the tile, whatever VLEN is; it is
+   permissible if that is 1, 2, 4, 8 or 16.  DF has the lambda state at
+   the start of each block.  */
+
+static void
+warn_tile_lambdas (lambda_dataflow &df)
+{
+  basic_block bb;
+  FOR_EACH_BB_FN (bb, cfun)
+    {
+      lambda_state cur = df.entry_state_of (bb);
+      rtx_insn *insn;
+      FOR_BB_INSNS (bb, insn)
+	{
+	  ime_vtype_req req;
+	  if (NONDEBUG_INSN_P (insn)
+	      && recog_memoized (insn) >= 0
+	      && tile_takes_vtype_lambda_p (insn)
+	      && !cur.request_p ()
+	      && ime_demand_after (insn, &req)
+	      && req.sew != ::get_sew (insn))
+	    {
+	      int sew = ::get_sew (insn);
+	      int bits = req.sew * (req.mul_c == LMUL_16 ? 16 : 1 << req.mul_c);
+	      int emul = bits / sew;
+	      if (bits % sew != 0 || emul > 16 || !pow2p_hwi (emul))
+		warning_at (INSN_LOCATION (insn), 0,
+			    "tile load or store with SEW %d cannot have the "
+			    "%<lambda%> of the multiply-accumulate with SEW %d "
+			    "that follows it; use the %<_as_e%d%> form",
+			    sew, req.sew, req.sew);
+	    }
+	  cur = lambda_transfer (insn, cur);
+	}
+    }
 }
 
 /* Return true if A and B have the same SEW, LMUL and policy.  */
@@ -3819,8 +3892,8 @@ private:
   }
 
   /* Insert the vsetvl for INFO at EMIT_TYPE relative to its insn.  An
-     IME instruction needs an IME vsetvl; see `gen_vsetvl_before' for an
-     instruction that uses vtype.lambda.  */
+     IME instruction needs an IME vsetvl; see `establish_tile_lambdas' for
+     a tile load or store that uses vtype.lambda.  */
   void insert_vsetvl_insn (enum emit_type emit_type, const vsetvl_info &info)
   {
     rtx_insn *rinsn = info.get_insn ()->rtl ();
@@ -3832,8 +3905,6 @@ private:
 	if (!pat)
 	  return;
       }
-    else if (emit_type == EMIT_BEFORE)
-      pat = gen_vsetvl_before (info, rinsn);
     else
       pat = info.get_vsetvl_pat ();
 
@@ -3903,11 +3974,6 @@ private:
 	  break;
 	if (!NONDEBUG_INSN_P (rinsn) || m_ime_removed.contains (rinsn))
 	  continue;
-	if (is_preserve_lambda_p (rinsn))
-	  {
-	    s = ime_state::none ();
-	    continue;
-	  }
 	if (unsigned *idx = info_of.get (rinsn))
 	  {
 	    for (unsigned i = *idx; i < block_info.local_infos.length ()
@@ -3917,9 +3983,7 @@ private:
 		s = ime_state_after_info (s, block_info.local_infos[i]);
 	    continue;
 	  }
-	lambda_state l = classify_lambda_effect (rinsn);
-	if (l.kind != lambda_state_kind::NOT_TOUCHED
-	    && l.kind != lambda_state_kind::USE_ONLY)
+	if (lambda_writer_p (rinsn))
 	  s = ime_state::none ();
       }
     return s;
@@ -5173,7 +5237,6 @@ pre_vsetvl::pre_global_vsetvl_info ()
 	  curr_info = block_info.local_infos[0];
 	}
       if (curr_info.valid_p () && !curr_info.vl_used_by_non_rvv_insn_p ()
-	  && !is_preserve_lambda_p (curr_info.get_insn ()->rtl ())
 	  && preds_all_same_avl_and_ratio_p (curr_info))
 	curr_info.set_change_vtype_only ();
 
@@ -5182,7 +5245,6 @@ pre_vsetvl::pre_global_vsetvl_info ()
       for (auto &curr_info : block_info.local_infos)
 	{
 	  if (prev_info.valid_p () && curr_info.valid_p ()
-	      && !is_preserve_lambda_p (curr_info.get_insn ()->rtl ())
 	      && m_dem.avl_available_p (prev_info, curr_info)
 	      && prev_info.get_ratio () == curr_info.get_ratio ())
 	    curr_info.set_change_vtype_only ();
@@ -5237,13 +5299,6 @@ pre_vsetvl::emit_vsetvl ()
 		      change_vsetvl_insn (curr_info);
 		    }
 		  prior_emission_in_bb = true;
-		}
-	      else if (is_preserve_lambda_p (insn->rtl ()))
-		{
-		  /* preserve_lambda's own local_info: skip.  It is its
-		     own vtype source, and lifting a plain vsetvli above
-		     it would clobber the live vtype.lambda before its
-		     csrr-and-merge reads it.  */
 		}
 	      else if (ime_vsetvl_provides_p (insn, curr_info))
 		{
@@ -5531,7 +5586,7 @@ pass_vsetvl::simple_vsetvl ()
 		    }
 		  continue;
 		}
-	      rtx pat = gen_vsetvl_before (info, rinsn);
+	      rtx pat = info.get_vsetvl_pat ();
 	      emit_insn_before (pat, rinsn);
 	      if (dump_file)
 		{
@@ -5610,221 +5665,12 @@ pass_vsetvl::lazy_vsetvl ()
   pre.finish ();
 }
 
-/* Forward intra-block scan from PLACEHOLDER for the first lambda-USE
-   consumer reachable before any non-placeholder vtype DEF/KILL.
-   Returns the consumer rtx_insn (whose vtype demand drives the
-   placeholder's rewrite) or nullptr if no such consumer exists.
-   Other `vsetvl_no_side_effects' placeholders along the way are
-   skipped: each gets rewritten independently when this function
-   visits it, so they do not cut the search short.  */
-
-static rtx_insn *
-find_lambda_use_consumer (rtx_insn *placeholder)
-{
-  basic_block bb = BLOCK_FOR_INSN (placeholder);
-  if (!bb)
-    return nullptr;
-
-  for (rtx_insn *p = NEXT_INSN (placeholder);
-       p && BLOCK_FOR_INSN (p) == bb;
-       p = NEXT_INSN (p))
-    {
-      if (!NONDEBUG_INSN_P (p))
-	continue;
-
-      if (insn_uses_lambda_p (p))
-	return p;
-
-      int code = INSN_CODE (p);
-      if (code == CODE_FOR_vsetvldi_no_side_effects
-	  || code == CODE_FOR_vsetvlsi_no_side_effects)
-	continue;
-
-      lambda_state s = classify_lambda_effect (p);
-      if (s.kind == lambda_state_kind::DEFINED
-	  || s.kind == lambda_state_kind::DEFINED_RUNTIME
-	  || s.kind == lambda_state_kind::KILLED)
-	return nullptr;
-    }
-  return nullptr;
-}
-
-/* Replace the `vsetvl<mode>_no_side_effects' PLACEHOLDER with a
-   lambda-preserving form chosen by REACH:
-     - DEFINED(N):        `gen_vsetvl_ime' with a const_int vtype that
-			  bakes in the lambda field (enc = N+1).  After
-			  the rewrite, the placeholder writes the full
-			  vtype atomically including lambda=N.
-     - DEFINED_RUNTIME:   `gen_riscv_vsetvl_preserve_lambda' which
-			  reads vtype.lambda at run time, ORs it into the
-			  static (SEW/LMUL/ta/ma) bits, then vsetvls.
-
-   The placeholder's own (SEW, LMUL, ta, ma) is the intrinsic
-   expander's arbitrary `e8,mfN' choice (see `expand_select_vl', which
-   leaves the choice to this pass because the placeholder only demands
-   the ratio).  Using those bits here
-   would emit a preserve_lambda with the wrong SEW reaching the
-   downstream lambda-USE consumer -- which for IME tile load/store
-   ops causes the hardware to compute the in-register stride against
-   the wrong element width and silently corrupt the tile geometry.
-
-   So instead we derive (SEW, LMUL, ta, ma) from the downstream
-   CONSUMER's mode and attributes -- that is the vtype the consumer
-   actually demands.  As `parse_insn' decodes preserve_lambda's vtype
-   operand, the LCM then sees this rewritten preserve_lambda as an available
-   vtype source for the consumer and elides any redundant second
-   lambda-preserving emission.
-
-   The dest_vl pseudo is preserved so downstream consumers still see
-   the correct VL register.  */
-
-static void
-rewrite_placeholder_lambda_preserving (rtx_insn *placeholder,
-				       rtx_insn *consumer,
-				       const lambda_state &reach)
-{
-  extract_insn_cached (placeholder);
-  rtx dest_vl = recog_data.operand[0];
-  rtx avl = recog_data.operand[1];
-
-  /* The vtype fields come from the downstream consumer, not from the
-     placeholder's own operands.  */
-  HOST_WIDE_INT static_vtype
-    = static_vtype_bits (::get_sew (consumer), ::get_vlmul (consumer),
-			 tail_agnostic_p (consumer),
-			 mask_agnostic_p (consumer));
-  rtx pat = gen_lambda_preserving_vsetvl (dest_vl, avl, static_vtype, reach,
-					  placeholder);
-  emit_insn_before (pat, placeholder);
-  delete_insn (placeholder);
-}
-
-/* Post-pass scan that closes the placeholder-vs-install reorder hazard.
-
-   The vsetvl pass does not DEF VTYPE_REGNUM on `vsetvl_no_side_effects'
-   placeholders pre-split, so scheduling can move such a placeholder
-   past a `riscv_vsetlambda_install'.  When the placeholder later splits
-   into a real vsetvli at epilogue_completed, that vsetvli sits between
-   the install and a downstream lambda consumer and WARL-clobbers
-   vtype.lambda.
-
-   Walk every block, maintaining a running lambda reach state (seeded
-   by the lambda dataflow's entry state and updated per insn via
-   `classify_lambda_effect').  When we encounter a placeholder under
-   a DEFINED / DEFINED_RUNTIME reach and a lambda-USE follows in the
-   same block before any other vtype DEF/KILL, rewrite the placeholder
-   into a lambda-preserving form (vsetvl_ime carrying lambda=N for
-   DEFINED, or vsetvl_preserve_lambda for DEFINED_RUNTIME).  */
-
-static void
-fixup_lambda_clobbering_placeholders ()
-{
-  if (!g_lambda_df)
-    return;
-
-  basic_block bb;
-  unsigned rewrites = 0;
-  FOR_EACH_BB_FN (bb, cfun)
-    {
-      lambda_state cur = g_lambda_df->entry_state_of (bb);
-
-      rtx_insn *insn, *next;
-      for (insn = BB_HEAD (bb);
-	   insn && insn != NEXT_INSN (BB_END (bb));
-	   insn = next)
-	{
-	  next = NEXT_INSN (insn);
-	  if (!NONDEBUG_INSN_P (insn))
-	    continue;
-
-	  int code = INSN_CODE (insn);
-	  bool is_placeholder
-	    = (code == CODE_FOR_vsetvldi_no_side_effects
-	       || code == CODE_FOR_vsetvlsi_no_side_effects);
-
-	  /* Only the DEFINED_RUNTIME case needs the fixup: with a static
-	     lambda the pass emits a `vsetvl_ime' before each lambda-USE
-	     consumer that carries lambda=N as a const, atomically
-	     re-establishing lambda after any intervening clobber.  With a
-	     runtime lambda the consumer's `vsetvl_preserve_lambda' reads
-	     vtype.lambda *at run time* -- if a plain vsetvli has clobbered
-	     it between install and consumer, the read sees the clobbered
-	     value, not the user's.  We must therefore replace the
-	     placeholder itself with a lambda-preserving form for the
-	     runtime case only.  */
-	  rtx_insn *consumer = nullptr;
-	  if (is_placeholder
-	      && cur.kind == lambda_state_kind::DEFINED_RUNTIME
-	      && (consumer = find_lambda_use_consumer (insn)) != nullptr)
-	    {
-	      if (dump_file)
-		fprintf (dump_file,
-			 "Fixup placeholder vsetvli insn %d: rewriting "
-			 "as vsetvl_preserve_lambda (runtime lambda) "
-			 "with vtype from consumer insn %d\n",
-			 INSN_UID (insn), INSN_UID (consumer));
-	      rewrite_placeholder_lambda_preserving (insn, consumer, cur);
-	      ++rewrites;
-	      /* The rewritten insn preserves lambda, so CUR stays
-		 valid as DEFINED_RUNTIME for the remainder of the block.  */
-	      continue;
-	    }
-
-	  lambda_state s = classify_lambda_effect (insn);
-	  switch (s.kind)
-	    {
-	    case lambda_state_kind::NOT_TOUCHED:
-	    case lambda_state_kind::USE_ONLY:
-	      break;
-	    case lambda_state_kind::DEFINED:
-	    case lambda_state_kind::DEFINED_RUNTIME:
-	    case lambda_state_kind::KILLED:
-	      cur = s;
-	      break;
-	    }
-	}
-    }
-
-  if (dump_file && rewrites)
-    fprintf (dump_file,
-	     "Fixup: rewrote %u placeholder%s to preserve user lambda\n",
-	     rewrites, rewrites == 1 ? "" : "s");
-}
-
 /* Main entry point for this pass.  */
 unsigned int
 pass_vsetvl::execute (function *)
 {
   if (n_basic_blocks_for_fn (cfun) <= 0)
     return 0;
-
-  /* PRE-SPLIT lambda-clobber placeholder fixup.
-
-     `vsetvl<mode>_no_side_effects' placeholders do not DEF VTYPE_REGNUM
-     pre-split, so the lambda dataflow sees them as NOT_TOUCHED and the
-     reach at the placeholder still reflects the user's most recent
-     `__riscv_vsetlambda' install.  Once split (a few lines down), each
-     placeholder becomes a real vsetvli that WARL-clobbers lambda; a
-     downstream IME tile/mmacc consumer then loses the user's lambda.
-
-     We must therefore run the dataflow AND rewrite the placeholders
-     BEFORE `split_all_insns' makes them indistinguishable from any
-     other plain vsetvli.  After rewrite, the affected placeholders
-     are `vsetvl_ime' (carrying lambda=N as a const) or
-     `vsetvl_preserve_lambda' (RMW that transplants the live lambda),
-     both of which split or expand to lambda-safe code.  */
-  if (has_vector_insn (cfun) && riscv_track_user_lambda)
-    {
-      lambda_dataflow pre_df;
-      if (dump_file)
-	fprintf (dump_file,
-		 "\nLambda dataflow (pre-split): scanning for placeholders that "
-		 "would WARL-clobber a live user lambda\n");
-      pre_df.run ();
-      g_lambda_df = &pre_df;
-      fixup_lambda_clobbering_placeholders ();
-      g_lambda_df = nullptr;
-    }
 
   /* The RVV instruction may change after split which is not a stable
      instruction. We need to split it here to avoid potential issue
@@ -5835,56 +5681,41 @@ pass_vsetvl::execute (function *)
   if (!has_vector_insn (cfun))
     return 0;
 
-  /* Run the lambda dataflow before either emission strategy.  Its
-     per-block entry states feed `lambda_reach_before'; its dead-install
-     list drives the vsetlambda DCE pass run immediately afterwards.  Both consumers
-     are gated by `-mtrack-user-lambda' (default on).  */
-  lambda_dataflow df;
-  if (riscv_track_user_lambda)
-    {
-      if (dump_file)
-	fprintf (dump_file,
-		 "\nLambda dataflow: running CFG-level analysis (DCE+cross-block elision)\n");
-      df.run ();
-      g_lambda_df = &df;
-      if (dump_file)
-	fprintf (dump_file,
-		 "Lambda dataflow: %u redundant vsetlambda install%s identified\n",
-		 df.dead_installs ().length (),
-		 df.dead_installs ().length () == 1 ? "" : "s");
-
-      /* Remove vsetlambda installs whose target lambda is already
-	 established at their insertion point.  This is the cross-block
-	 generalisation of the local DCE: a single user setter that
-	 dominates the function entry block makes every subsequent
-	 in-loop vsetlambda(N) redundant.  */
-      if (!df.dead_installs ().is_empty ())
-	{
-	  if (dump_file)
-	    fprintf (dump_file,
-		     "\nLambda DCE: removing %u redundant vsetlambda "
-		     "install%s\n",
-		     df.dead_installs ().length (),
-		     df.dead_installs ().length () == 1 ? "" : "s");
-	  for (rtx_insn *ins : df.dead_installs ())
-	    {
-	      if (dump_file)
-		{
-		  fprintf (dump_file, "  delete redundant install insn %d:\n",
-			   INSN_UID (ins));
-		  print_rtl_single (dump_file, ins);
-		}
-	      delete_insn (ins);
-	    }
-	}
-    }
-
   if (!optimize || vsetvl_strategy == VSETVL_SIMPLE)
     simple_vsetvl ();
   else
     lazy_vsetvl ();
 
-  g_lambda_df = nullptr;
+  /* With every vsetvl in place, the SEW of vtype is known at each point
+     and so is whether a requested lambda still holds.  Have the tile
+     loads and stores get the lambda requested for them, and remove the
+     `__riscv_vsetlambda' installs that request a lambda which holds
+     already.  Establishing a lambda changes the state after it, so
+     repeat until nothing changes.  Gated by `-mtrack-user-lambda'
+     (default on).  */
+  if (riscv_track_user_lambda)
+    {
+      if (dump_file)
+	fprintf (dump_file, "\nLambda dataflow: establish the lambda of tile "
+		 "loads and stores\n");
+      lambda_dataflow df;
+      do
+	df.run ();
+      while (establish_tile_lambdas (df));
+      warn_tile_lambdas (df);
+
+      for (rtx_insn *ins : df.dead_installs ())
+	{
+	  if (dump_file)
+	    {
+	      fprintf (dump_file, "  Delete redundant vsetlambda install "
+		       "insn %d:\n", INSN_UID (ins));
+	      print_rtl_single (dump_file, ins);
+	    }
+	  delete_insn (ins);
+	}
+    }
+
   return 0;
 }
 

@@ -247,6 +247,11 @@ struct GTY(())  machine_function {
   rtx ime_probe_cache_vtype[RISCV_IME_PROBE_CACHE_SIZE];
   rtx ime_probe_cache_bad[RISCV_IME_PROBE_CACHE_SIZE];
   int ime_probe_cache_count;
+
+  /* The pseudo that holds the lambda field, in its vtype position, of
+     the last `__riscv_vsetlambda' request with a run-time or a zero
+     argument; see `riscv_ime_lambda_request'.  */
+  rtx ime_lambda_request;
 };
 
 /* Information about a single argument.  */
@@ -12453,6 +12458,32 @@ void
 riscv_ime_set_last_full_vtype (rtx pseudo)
 {
   cfun->machine->ime_last_full_vtype = pseudo;
+}
+
+/* Return the pseudo that holds the lambda field, in its vtype position,
+   of the last `__riscv_vsetlambda' request with a run-time or a zero
+   argument, and zero if there was none: a request for zero keeps or
+   selects a lambda, as a vsetvli does.  A tile load or store that takes
+   its lambda from vtype has the pseudo as an operand, so that the vsetvl
+   pass can make the request again at the SEW of the tile.  The pseudo is
+   created on first use and is zero on entry to the function.  */
+
+rtx
+riscv_ime_lambda_request (void)
+{
+  if (!cfun->machine->ime_lambda_request)
+    {
+      rtx reg = gen_reg_rtx (Pmode);
+      start_sequence ();
+      emit_move_insn (reg, const0_rtx);
+      rtx_insn *seq = end_sequence ();
+      /* The CFG is still being built during expansion; see
+	 `emit_ime_runtime_vtype_setup'.  */
+      edge e = single_succ_edge (ENTRY_BLOCK_PTR_FOR_FN (cfun));
+      insert_insn_on_edge (seq, e);
+      cfun->machine->ime_lambda_request = reg;
+    }
+  return cfun->machine->ime_lambda_request;
 }
 
 rtx
